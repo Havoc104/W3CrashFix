@@ -93,6 +93,9 @@ static ID3D12Device *g_dev;                          // the game's D3D12 device 
 static char g_driver[64] = "unknown";                // graphics driver version (see init)
 static int g_dredWanted, g_dredOn;                   // GpuCrashDetails=1 in W3CrashFix.ini / DRED really switched on in time
 static int g_dumpWanted;                             // CrashDump=1 in W3CrashFix.ini (see "crash dump")
+#ifdef W3_CRASHTEST
+static int g_unknownTest;                            // UnknownCrashTest=1 (TEST BUILDS only): a test-key crash counts as unknown
+#endif
 static int g_dumpDone;                               // this crash's dump was written (see "crash dump")
 static void vram(char *out, size_t n) {
     DXGI_QUERY_VIDEO_MEMORY_INFO l = {0}, nl = {0};
@@ -456,7 +459,7 @@ static void game_version(void) {
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.0.1-5.0.17"
+#define W3CF_VERSION "3.1.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
@@ -542,6 +545,21 @@ static char g_crStack[65536], g_crFiles[1024];
 static char g_crOthers[320];
 static int g_crOurs;            // W3CrashFix's own code is at the crash address or anywhere in the call stack (see the verdict)
 static DWORD64 g_crFrames[16]; static int g_crNFrames;   // the first addresses as numbers, for the verdict (it needs 4)
+
+// Add-on hints (3.1.0): when a known file version shows up in a call stack, the verdict says so and points the player
+// to the add-on's author. The table exists so the report is more useful than a general "ask the author" sentence.
+// Keep it current: remove or update an entry when the add-on's author releases a fix for the version listed here.
+// Match is by file name (case-insensitive) and exact version string; no other version gets a hint.
+static const struct { const char *file; const char *ver; const char *hint; } add_on_hints[] = {
+    { "tw3se.dll", "1.4.4.0",
+      // Evidence for this entry (30 Nov 2026): four of the five crash reports from W3CrashFix 3.0.1 on game 5.02 had
+      // this exact tw3se.dll version in the call stack, all reading address 0xFFFFFFFFFFFFFFFF - but from two players
+      // only (one sent three), so it is a pattern, not proof: the hint only suggests checking for a newer version. Player
+      // names are not repeated in the player-facing hint (privacy: no real player data in public texts).
+      "The script extender tw3se.dll 1.4.4.0 is in the call stack. This version of the script extender shows up in "
+      "more than one crash report on game version 5.02. Check whether there is a newer version of the script extender "
+      "for patch 5.02." },
+};
 static void mod_version(HMODULE m, char *out, int sz) {
     out[0] = 0;
     HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));   // 16 = RT_VERSION
@@ -694,6 +712,10 @@ static void load_settings(void) {
     g_dredWanted = strcmp(v, "1") == 0;
     ini_get(L"CrashDump", v, sizeof v);
     g_dumpWanted = strcmp(v, "1") == 0;
+#ifdef W3_CRASHTEST
+    ini_get(L"UnknownCrashTest", v, sizeof v);
+    g_unknownTest = strcmp(v, "1") == 0;
+#endif
 }
 
 // ---------------------------------------------------------------- in-game mods and the report id
@@ -1405,6 +1427,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     }
 
     long long rva = g_base ? (long long)((unsigned char *)er->ExceptionAddress - g_base) : -1;
+    int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0 : -1;
     // The verdict. Since 3.0.0 W3CrashFix has no fix of its own any more (game patch 5.02 has it), so the verdict no
     // longer says whether this is "the crash W3CrashFix fixes". It says three things:
     //  - whether W3CrashFix's own code took part (since 2.0.0; Onno, 20 Nov 2026: "it should be made clearer that
@@ -1438,8 +1461,79 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
              : "W3CrashFix only noticed the crash and saved this report.",
              others,
              g_oldGame ? " This game is older than patch 5.02. That patch fixes a crash in the game itself (the descriptor heap leak), "
-                         "so please update the game first: we only look at crash reports from game version 5.02 or newer." : "");
+                         "so please update the game first: we only look at crash reports from game version 5.02 or newer. "
+                         "This report is still yours to use; only sending it to us is of no use: it is deleted without being analysed." : "");
     const char *verdict = verdictBuf;
+    // Unknown crash (3.1.0; Onno, 29 Nov 2026: "we need to encourage users to upload their log and dump if they get a
+    // crash we don't know"): not the known GPU crash, no sign of our own code, no other mod or add-on in the call
+    // stack, and a game of patch 5.02 or newer (older games' reports are not looked at). The verdict above stays as it
+    // is; this only adds a request for the log, and for the dump when there is one. With crash dumps off, the next
+    // game start offers to switch them on (see "ask about crash dumps" below); the crash path itself shows no window.
+    // The marker UnknownCrashPending=1 in W3CrashFix.ini carries this across the restart: the ini is the mod's one
+    // settings file, it survives the restart, and one small key write here is cheap. (Drafted by Qwen, reviewed and
+    // corrected by Claude: appended instead of replacing the verdict, old games left out.)
+    // Not on a modded game either (same test as the "another mod is a likely cause" sentence above): in-game mods never
+    // show up in the call stack, so without this a crash on a game with 80 mods counted as unknown (zelink2a's report,
+    // 29 Nov 2026). Mod-related crashes are noted, not chased; a clean game is where an unknown crash matters.
+    int unknown = ki < 0 && !g_crOurs && g_crOthers[0] == 0 && !g_oldGame && !(g_modsFound > 0 || nOtherFiles > 1);
+    int dumpOn = g_dumpWanted;
+#ifdef W3_CRASHTEST
+    // Test hook (Onno, 30 Nov 2026: "is there a button to simulate an unknown crash?"): with UnknownCrashTest=1 in
+    // W3CrashFix.ini, a crash from a test key counts as unknown even on a modded game, and crash dumps count as off
+    // for this decision, so the whole path (report text, marker, offer at the next start) can be seen in a real game.
+    // The other-mods sentence above still stands in the verdict; that is expected in this test.
+    if (g_unknownTest && g_testCrash) {
+        unknown = 1; dumpOn = 0;
+        logf("TEST: UnknownCrashTest=1 - this test-key crash is treated as an unknown crash, with crash dumps taken as off");
+    }
+#endif
+    if (unknown) {
+        size_t n = strlen(verdictBuf);
+        if (dumpOn)
+            snprintf(verdictBuf + n, sizeof verdictBuf - n, " This crash is one we do not know yet. Please send the crash log, and the crash "
+                     "dump saved with it (W3CrashFix.crash.dmp), with the Send button on the report page: they help to find out what happened.");
+        else {
+            snprintf(verdictBuf + n, sizeof verdictBuf - n, " This crash is one we do not know yet. Please send the crash log with the Send "
+                     "button on the report page: it helps to find out what happened. The next time you start the game, W3CrashFix "
+                     "will offer to switch on crash dumps, so that if this crash happens again, it comes with more to look at.");
+            if (ini_set(L"UnknownCrashPending", "1")) logf("crash dumps: unknown crash - the next game start will offer to switch on CrashDump");
+            else logf("crash dumps: unknown crash, but W3CrashFix.ini could not be written (error %lu); no offer at the next start", GetLastError());
+        }
+    }
+    // Add-on hint (3.1.0): each file in the call stack is checked against the add_on_hints table, by file name
+    // (case-insensitive) and exact version. g_crFiles holds those files as "name version" pairs (built by fmt_stack),
+    // e.g. "witcher3.exe 1.0.0, tw3se.dll 1.4.4.0". A match appends a concrete sentence to the verdict: the generic
+    // sentence above already says "the place to ask is the author of that file"; this adds that this exact version is
+    // the one seen in several reports on game 5.02, so the player can check for a newer one. Appended, never
+    // replacing. A version not in the table (e.g. tw3se 1.4.5) gets no hint, so the hint never reaches a player who
+    // already updated.
+    {
+        int hintAdded = 0;
+        for (size_t h = 0; h < sizeof add_on_hints / sizeof add_on_hints[0] && !hintAdded; h++) {
+            const char *p = g_crFiles;
+            while (p && *p && !hintAdded) {
+                const char *comma = strchr(p, ',');
+                char entry[256];
+                int n = comma ? (int)(comma - p) : (int)strlen(p);
+                if (n >= (int)sizeof entry) n = (int)sizeof entry - 1;
+                memcpy(entry, p, n); entry[n] = 0;
+                // entry is "name version" (or "name (no version)"); name is up to the first space, version the rest
+                const char *sp = strchr(entry, ' ');
+                if (sp
+                    && (int)(sp - entry) == (int)strlen(add_on_hints[h].file)
+                    && _strnicmp(entry, add_on_hints[h].file, strlen(add_on_hints[h].file)) == 0
+                    && strcmp(sp + 1, add_on_hints[h].ver) == 0) {
+                    size_t len = strlen(verdictBuf);
+                    snprintf(verdictBuf + len, sizeof verdictBuf - len, " %s", add_on_hints[h].hint);
+                    logf("[CRASH] add-on hint matched: %s %s", add_on_hints[h].file, add_on_hints[h].ver);
+                    hintAdded = 1;
+                }
+                if (!comma) break;
+                p = comma + 1;
+                while (*p == ' ') p++;
+            }
+        }
+    }
     // Known crashes (since 2.0.0; Onno, 19 Nov 2026): a crash that several players' reports share, with what is known
     // and what may help, shown on the report page (a block of its own below the summary) and in the summary.
     // Since 3.0.0 the list holds one entry, the graphics card dropping out. It is recognised by what happened, not by
@@ -1454,7 +1548,6 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
             // Onno, 26 Nov 2026: "is there a way for them to see that report natively" - Windows' own record of the drop-out
             "Windows keeps its own record of such a drop-out: press Win+R, run \"perfmon /rel\" and look for a \"Hardware error\" at the time of the crash." } },
     };
-    int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0 : -1;
     const char *gpuTip = ki < 0 ? NULL
         : g_dredOn ? "The \"GPU state\" line of the crash log says why Windows stopped the graphics card and which work it had not finished."
         : "The \"GPU state\" line of the crash log says why Windows stopped the graphics card.";
@@ -1558,6 +1651,10 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
            // Send button always in view (Onno, 20 Nov 2026: "the send button should always be visible. i had to scroll down"): its line sticks to the bottom of the window until the page is scrolled past it
            ".sb{position:sticky;bottom:0;margin:0;padding:10px 0;background:#16181c;border-top:1px solid #2c3036;z-index:1}"
            ".k{background:#10263a;border:1px solid #2f6da3;border-radius:6px;padding:10px 14px;margin:12px 0}.k ul{margin:6px 0}"
+           // 3.1.0 (Onno, 30 Nov 2026, "are users encouraged enough to upload their logs and/or dumps when they encounter
+           // an unknown crash"): an unknown crash gets a box of its own, like a known crash, but in its own colour - a soft
+           // purple, not the known-crash blue and not alarming red.
+           ".u{background:#2a1e3d;border:1px solid #7a5cb0;border-radius:6px;padding:10px 14px;margin:12px 0}"
            "</style></head><body><h1>The Witcher 3 crashed</h1>");
     // When the crash happened, and a notice if the page is opened again later (Onno, 18 Nov 2026): the page and the
     // crash log stay until the next crash the mod catches, so an old page must not look like a new crash.
@@ -1596,16 +1693,44 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         if (gpuTip) { html_esc(gpuTip, e, sizeof e); put(f, e); }
         put(f, "</div><pre hidden>");   // keeps the "</pre>" below balanced
     }
+    // Unknown crash (3.1.0; Onno, 30 Nov 2026: "are users encouraged enough to upload their logs and/or dumps when they
+    // encounter an unknown crash?"). The crash we want most used to sit only as a sentence at the end of the grey
+    // verdict; it gets a box of its own now, like a known crash, after the verdict and before "The file(s) to send".
+    // The verdict sentence stays exactly as it is (it is also in the crash log's summary, which is what gets sent);
+    // this box is added, not a replacement (drafted by Qwen). "new to us", not a promise of a fix.
+    if (unknown) {
+        put(f, "</pre><div class=\"u\"><b>This crash is new to us.</b> ");
+        if (g_dumpDone)
+            put(f, "Your crash log and the crash dump are the most useful things you can send. With them, we can look at what happened.</div><pre hidden>");
+        else
+            put(f, "Your crash log is the most useful thing you can send. With it, we can look at what happened.</div><pre hidden>");
+    }
     // With a crash dump (CrashDump=1, since 2.0.0) both files are listed under the heading (Onno, 20 Nov 2026, looking at
-    // the page: "we don't need the crashdump here?" - "yes"); the dump stays marked optional, and the button still copies
-    // only the crash log's path (a file window takes one pasted path).
+    // the page: "we don't need the crashdump here?" - "yes"); the button still copies only the crash log's path (a file
+    // window takes one pasted path). For an unknown crash the dump is listed as the part that helps most, not "optional"
+    // (see the 3.1.0 note below the dmp line); any other crash keeps "optional".
+    // On a game older than patch 5.02 the Send button stays (by design: uploading is still possible), but a box right
+    // above the files says that it is of no use (Onno, 30 Nov 2026: "remind them that doing so is useless, their files
+    // will be deleted without analysing them"). The verdict says it too; the box makes sure it is not missed.
+    if (g_oldGame)
+        // Onno, same night: "that doesn't mean the mod is useless on older versions" - so the box says first that the
+        // report is still the player's to use, and only then that sending it does not help.
+        put(f, "</pre><p class=\"o\"><b>This game is older than patch 5.02.</b> W3CrashFix works on it as on any version: this report and "
+               "the crash log are yours to read and to share when you ask for help. Only sending them to us is of no use: crash logs and "
+               "crash dumps from older game versions are deleted without being analysed. Updating the game is the best step.</p><pre hidden>");
     put(f, g_dumpDone ? "</pre><p><b>The files to send:</b><br><code>" : "</pre><p><b>The file to send:</b><br><code>");
     put(f, dirEsc);
     if (g_dumpDone) {
         put(f, W3CF_REPORT_DIR "\\W3CrashFix.crash.log</code><br><code>");
         put(f, dirEsc);
-        put(f, W3CF_REPORT_DIR "\\W3CrashFix.crash.dmp</code> <span class=\"s\">(optional: the crash dump, because you switched on CrashDump=1. "
-               "It helps to find the cause, and it may contain bits of the game's memory, such as file paths with your Windows user name.)</span><br>"
+        // 3.1.0 (Onno, 30 Nov 2026): for an unknown crash the dump is not "optional" - it is the part that helps most,
+        // and the page must say so. The privacy part stays word for word; any other crash keeps the old text exactly.
+        // (Claude, review: a ?: between string literals does not compile - C only joins literals that stand next to
+        // each other - so the sentence is written in three parts.)
+        put(f, W3CF_REPORT_DIR "\\W3CrashFix.crash.dmp</code> <span class=\"s\">(");
+        put(f, unknown ? "the crash dump, because you switched on CrashDump=1. It helps most for this crash, "
+                       : "optional: the crash dump, because you switched on CrashDump=1. It helps to find the cause, ");
+        put(f, "and it may contain bits of the game's memory, such as file paths with your Windows user name.)</span><br>"
                "<span class=\"s\">A small folder window has opened in the lower right corner with both files. To send both, pick both in the file window "
                "of the upload page, or drag both from the folder window onto the page. The folder stays as it is until the game crashes again.</span></p>");
     } else
@@ -1877,6 +2002,9 @@ static void start_work(void);
 #define ID_NOTE    106
 #define ID_CHANGED 108
 #define ID_SOURCE  107
+#define ID_DUMPS_TEXT 200   // the text of the crash-dump offer window (new in 3.1.0)
+#define ID_DUMPS_YES  201
+#define ID_DUMPS_NO   202
 static HINSTANCE g_hmod;
 static wchar_t g_self[MAX_PATH];                     // full path of the mod's own file
 static const char g_licTitle[] = "W3CrashFix " W3CF_VERSION " - license";
@@ -1996,12 +2124,15 @@ static HANDLE g_licDone;                             // set once the user has ch
 static void **g_cwSlot;
 static CWEA_t g_cwOrig;
 static volatile LONG g_held;
+// What the game is held for, for the log lines below: the license window, or (3.1.0) only the crash-dump offer.
+// Before 30 Nov 2026 the dump offer's hold was logged as "license: ..." too, which was wrong on players' PCs.
+static const char *g_holdFor = "license";
 static HWND WINAPI h_CreateWindowExA(DWORD ex, LPCSTR cls, LPCSTR title, DWORD style, int x, int y, int w, int h,
                                      HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
     if (WaitForSingleObject(g_licDone, 0) == WAIT_TIMEOUT) {
-        if (InterlockedExchange(&g_held, 1) == 0) logf("license: the game wants to create its window - held until the user has chosen");
+        if (InterlockedExchange(&g_held, 1) == 0) logf("%s: the game wants to create its window - held until the user has chosen", g_holdFor);
         WaitForSingleObject(g_licDone, INFINITE);
-        logf("license: the game continues");
+        logf("%s: the game continues", g_holdFor);
     }
     return g_cwOrig(ex, cls, title, style, x, y, w, h, parent, menu, inst, param);
 }
@@ -2028,14 +2159,124 @@ static void hold_game(void) {
                     break;
                 }
         }
-    logf(g_cwSlot ? "license: the game will wait with its window until the user has chosen"
-                  : "license: the game's window function was not found - the game starts behind the dialog");
+    logf(g_cwSlot ? "%s: the game will wait with its window until the user has chosen"
+                  : "%s: the game's window function was not found - the game starts behind the dialog", g_holdFor);
 }
 static void release_game(void) {
     if (g_cwSlot) set_slot(g_cwSlot, (void *)g_cwOrig);            // back to Windows' own function
     if (g_licDone) SetEvent(g_licDone);
 }
 
+// ---------------------------------------------------------------- ask about crash dumps after an unknown crash
+// Shown once per unknown crash, at the next game start, before the game's window is created (the game is held the
+// same way as for the license dialog: its call to CreateWindowExA waits on g_licDone). It offers CrashDump=1 so the
+// next time the same crash happens it comes with a dump. Off by default: the player chooses, and a "no" is not asked
+// again until another unknown crash. The crash path itself never shows this: it only writes the marker
+// (UnknownCrashPending=1) into W3CrashFix.ini, which the start flow reads back. That is the simplest safe way to
+// remember "the last crash was unknown" across the game restart - the ini is already the mod's one settings file,
+// it survives the restart, and writing one small key in the crash path is cheap.
+// Test hook (W3_CRASHTEST builds): the setting AskDumpTest=1 forces the window to appear even without a previous
+// unknown crash, so it can be seen without a real one. Release builds ignore it (it is not read), mirroring how the
+// test builds' reserved ReportId=1337testlulz works.
+static const char g_dumpsText[] =
+    // 3.1.0 (Onno, 30 Nov 2026): a player who closed the report page without sending gets a second chance here: the
+    // crash log is still on the PC until the next crash, so the first paragraph says where. Qwen's draft had this as a
+    // fourth paragraph, which repeated the first one's request; merged on Onno's screenshot of test build 4 ("looks
+    // good"). The names are the mod's own (W3CrashFix-report.html, written next to the mod in bin\x64_dx12).
+    "The last crash of The Witcher 3: Wild Hunt Remastered was one we do not know yet. The most useful help now is "
+    "to send the crash log. It is still on your PC until the next crash: open the report page W3CrashFix-report.html "
+    "in the game's bin\\x64_dx12 folder and use its Send button.\r\n"
+    "\r\n"
+    "For the NEXT time this crash happens, you can switch on a crash dump: it shows what the game was working on "
+    "when it crashed, much more than the log can. It can contain bits of the game's memory, such as file paths with "
+    "your Windows user name, which is why it is off by default and you choose whether to send it.\r\n"
+    "\r\n"
+    "Nothing is sent by the mod itself: it only writes W3CrashFix.crash.dmp next to the crash log. You can switch it "
+    "off again at any time (CrashDump=0 in W3CrashFix.ini).";
+static DWORD g_dumpsOpened;                          // when the offer appeared (GetTickCount)
+static INT_PTR CALLBACK dumps_proc(HWND d, UINT m, WPARAM w, LPARAM l) {
+    (void)l;
+    switch (m) {
+    case WM_INITDIALOG:
+        SetWindowTextA(d, "W3CrashFix " W3CF_VERSION " - crash dumps");
+        SetDlgItemTextA(d, ID_DUMPS_TEXT, g_dumpsText);
+        SetForegroundWindow(d);
+        SetFocus(GetDlgItem(d, ID_DUMPS_TEXT));       // not on a button: a key pressed to skip the game's intro must not choose
+        g_dumpsOpened = GetTickCount();
+        return FALSE;
+    case WM_CLOSE:                             // Alt+F4: ignored, like the license window
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(w)) {                   // IDCANCEL (Esc) is ignored on purpose
+        case IDOK:                             // Enter: the same as the Yes button, for players without a mouse - but
+            if (GetTickCount() - g_dumpsOpened < 3000) return TRUE;   // not in the first 3 seconds (intro-skipping keys)
+            /* fall through */
+        case ID_DUMPS_YES:                     // Yes: switch CrashDump on (start_work, right after, will load dbghelp.dll)
+            if (ini_set(L"CrashDump", "1")) logf("crash dumps: switched on by the offer at game start (CrashDump=1 in W3CrashFix.ini)");
+            else logf("crash dumps: said yes, but W3CrashFix.ini could not be written (error %lu)", GetLastError());
+            ini_set(L"UnknownCrashPending", "0");
+            EndDialog(d, 1);
+            return TRUE;
+        case ID_DUMPS_NO:                      // No: ask again only after another unknown crash
+            ini_set(L"UnknownCrashPending", "0");
+            logf("crash dumps: left off by the offer at game start (CrashDump stays off; asked again only after another unknown crash)");
+            EndDialog(d, 0);
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+// Whether the crash-dump offer is due: the last crash was unknown (UnknownCrashPending=1; "No" writes 0, so test for
+// "1", not for "not empty") and crash dumps are still off. In test builds AskDumpTest=1 forces it.
+static int dump_offer_due(void) {
+    char mark[8]; ini_get(L"UnknownCrashPending", mark, sizeof mark);
+    char cd[8]; ini_get(L"CrashDump", cd, sizeof cd);
+    int due = strcmp(mark, "1") == 0 && strcmp(cd, "1") != 0;
+#ifdef W3_CRASHTEST
+    static int said;                                    // called twice on a normal start (DllMain, then ask_dump_window): log once
+    char ut[8]; ini_get(L"UnknownCrashTest", ut, sizeof ut);          // see UnknownCrashTest in crash_report
+    if (!due && strcmp(ut, "1") == 0 && strcmp(mark, "1") == 0) { due = 1; if (!said++) logf("TEST: UnknownCrashTest=1 in W3CrashFix.ini - offering crash dumps although CrashDump=1 is set"); }
+    char tst[8]; ini_get(L"AskDumpTest", tst, sizeof tst);
+    if (strcmp(tst, "1") == 0) { due = 1; if (!said++) logf("TEST: AskDumpTest=1 in W3CrashFix.ini - showing the crash-dump offer without a previous unknown crash"); }
+#endif
+    return due;
+}
+static void ask_dump_window(void) {
+    if (dump_offer_due()) {
+        static DWORD buf[256];                                     // DWORD array: correctly aligned for the template
+        memset(buf, 0, sizeof buf);
+        DLGTEMPLATE *t = (DLGTEMPLATE *)buf;
+        t->style = DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION;
+        t->dwExtendedStyle = WS_EX_TOPMOST;                        // stays visible on top of the game's window
+        // Sizes (dialog units) from Onno's screenshot of the first test (30 Nov 2026): the text needs about 80 units at
+        // 300 wide; the buttons had a gap above and below them ("not too much though") - 6 units above, 10 below. The
+        // second-chance paragraph (3.1.0, Onno, 30 Nov 2026) adds a blank line plus wrapped lines, about 40 units: the
+        // text, the buttons and the dialog all grow by 40, so those two gaps stay what they were.
+        t->cdit = 3; t->cx = 300; t->cy = 141;        // 30 Nov, after test build 4: 12 text rows of about 8.4 units, 8 above the buttons, 10 below
+        WORD *p = (WORD *)(t + 1);
+        *p++ = 0; *p++ = 0; *p++ = 0;
+        *p++ = 9;
+        for (const wchar_t *f = L"Segoe UI"; *f; f++) *p++ = *f;
+        *p++ = 0;
+        p = dlg_item(p, SS_LEFT, 7, 7, 286, 104, ID_DUMPS_TEXT, 0x82, L"");
+        p = dlg_item(p, BS_PUSHBUTTON | WS_TABSTOP, 7, 116, 140, 15, ID_DUMPS_YES, 0x80, L"Yes, switch it on");
+        p = dlg_item(p, BS_PUSHBUTTON | WS_TABSTOP, 153, 116, 140, 15, ID_DUMPS_NO, 0x80, L"No, keep it off");
+        INT_PTR r = DialogBoxIndirectParamW(g_hmod, t, NULL, dumps_proc, 0);
+        if (r < 0) logf("crash dumps: the offer could not be shown (error %lu)", GetLastError());
+    }
+}
+// Run on its own thread once DllMain has returned (a dialog cannot be shown safely while Windows is still loading
+// the mod). Used on the "already accepted" start: the license was accepted on an earlier session, so the mod does
+// not go through license_thread. The offer must still come before the game's window, so the game is held (the same
+// way as for the license) and this thread shows the offer, then releases the game and starts the mod, in that order.
+static DWORD WINAPI offer_then_work(LPVOID unused) {
+    (void)unused;
+    ask_dump_window();
+    release_game();
+    start_work();
+    return 0;
+}
 static DWORD WINAPI license_thread(LPVOID unused) {
     (void)unused;
     logf("license: asking the user to accept the license (GNU GPL v3 or later)");
@@ -2046,6 +2287,7 @@ static DWORD WINAPI license_thread(LPVOID unused) {
         else logf("license: accepted, but W3CrashFix.ini could not be written (error %lu) - the dialog will return", GetLastError());
         g_accepted = 1;
         if (g_dredWanted && g_cwSlot) dred_switch_on((LPVOID)1);    // the game is still held before its window: see dred_switch_on
+        ask_dump_window();                                          // the game is still held: the offer appears before the game's window
         start_work();
     } else if (r == 3) {
         wchar_t to[MAX_PATH]; lstrcpyW(to, g_dir); lstrcatW(to, L"W3CrashFix.removed");
@@ -2102,7 +2344,10 @@ static void write_send_page(void) {
            "Logs of both, with and without mods, from the same PC are especially helpful.</p>");
     if (g_oldGame)
         put(f, "<p class=\"o\"><b>Please update the game first.</b> This game is older than patch 5.02. That patch fixes a crash in the "
-               "game itself, and we only look at logs and crash reports from game version 5.02 or newer.</p>");
+               "game itself, and we only look at logs and crash reports from game version 5.02 or newer. "
+               // Onno, 30 Nov 2026: "remind them that doing so is useless, their files will be deleted without analysing them"
+               "W3CrashFix keeps working here and the log is yours to read. <b>Only sending a file from this game version is of no use: "
+               "it is deleted without being analysed.</b></p>");
     put(f, "<p class=\"s\">This page is a file on your own PC, not a website: look at the address bar, it starts with <code>file:</code>. "
            "The mod itself never connects to the internet. Only your browser does, and only when you click the button.</p>"
            "<p><b>The file to send:</b><br><code>");
@@ -2228,7 +2473,18 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         int ask = wcsstr(exe, L"witcher3.exe") && !accepted_this_license();
         g_accepted = !ask;
         game_version();
-        if (!ask) start_work();
+        if (!ask) {
+            // The crash-dump offer (3.1.0): if the last session ended with an unknown crash and CrashDump is still
+            // off, the offer is shown before the game's window is created, exactly like the license dialog. A dialog
+            // cannot be shown safely while Windows is still loading the mod, so it runs on its own thread, and the
+            // game is held (its CreateWindowExA waits on g_licDone) until the user has chosen.
+            if (dump_offer_due()) {
+                g_holdFor = "crash dumps";
+                hold_game();
+                HANDLE t = CreateThread(NULL, 0, offer_then_work, NULL, 0, NULL);   // runs once DllMain has returned
+                if (t) CloseHandle(t); else { release_game(); start_work(); }
+            } else start_work();
+        }
         else {
             hold_game();
             HANDLE t = CreateThread(NULL, 0, license_thread, NULL, 0, NULL);   // runs once DllMain has returned

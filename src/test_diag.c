@@ -157,6 +157,17 @@ int wmain(int argc, wchar_t **argv) {
         Sleep(500);
         return 0;
     }
+    // 3.1.0, arguments "dumpyes" / "dumpno": the crash-dump offer window (ids 201 Yes, 202 No in w3crashfix.c). Like
+    // "accept": the game's window must be held while the offer is open and created right after the answer.
+    if (argc > 2 && (!wcscmp(argv[2], L"dumpyes") || !wcscmp(argv[2], L"dumpno"))) {
+        HANDLE th = CreateThread(NULL, 0, make_window, NULL, 0, NULL);
+        Sleep(1500);
+        if (g_windowMade) { puts("the window was created while the crash-dump offer was still open"); return 5; }
+        if (!press(!wcscmp(argv[2], L"dumpyes") ? 201 : 202, 0)) return 4;
+        if (WaitForSingleObject(th, 5000) != WAIT_OBJECT_0 || !g_windowMade) { puts("the window was not created after the answer"); return 6; }
+        Sleep(500);
+        return 0;
+    }
     if (argc > 2 && !wcscmp(argv[2], L"decline")) {          // tick "I decline", press OK, then "OK" in the final message
         if (!press(101, 102) || !press(IDCANCEL, 0)) return 4;   // the one button of an MB_OK box has id 2
         Sleep(500);
@@ -173,6 +184,19 @@ int wmain(int argc, wchar_t **argv) {
         if (!g_frozenShown) { puts("the frozen stand-in window is not visible, so the test would prove nothing"); return 9; }
         SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
         *(volatile int *)0 = 1;
+    }
+    // Argument "crashaddon" (3.1.0 add-on hint test): load tw3se.dll from this program's folder and crash inside its
+    // exported function, so the crash address and the call stack are in tw3se.dll. That makes the "Files in the call
+    // stack:" line read "tw3se.dll <version>", exactly what the add_on_hints table in w3crashfix.c matches (name and
+    // exact version). The .def in this folder is the export table; build.ps1 built tw3se.dll before this run.
+    if (argc > 2 && !wcscmp(argv[2], L"crashaddon")) {
+        HMODULE a = LoadLibraryW(L"tw3se.dll");
+        if (!a) { printf("crashaddon: tw3se.dll not loaded (%lu)\n", GetLastError()); return 20; }
+        void (*fn)(void) = (void (*)(void))GetProcAddress(a, "Tw3seCrash");
+        if (!fn) { printf("crashaddon: Tw3seCrash not found (%lu)\n", GetLastError()); return 21; }
+        fn();   // the crash: the report must name tw3se.dll in the call stack
+        printf("crashaddon: tw3se.dll did not crash\n");   // not reached: the crash aborts this process
+        return 22;
     }
     // Argument "crash": crash on purpose, so the mod's crash report (log line, crash log, report page) can be checked.
     if (argc > 2 && !wcscmp(argv[2], L"crash")) {

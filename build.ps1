@@ -100,6 +100,9 @@ Run @cc @installerFlags -o build\W3CrashFix-Installer.exe src\installer.c src\in
 Set-PeChecksum build\W3CrashFix-Installer.exe
 'Built build\dinput8.dll, build\W3CrashFix.asi and build\W3CrashFix-Installer.exe'
 
+# 3.1.0: a crash the stand-in game counts as unknown sets UnknownCrashPending=1, and the next start would then hold the
+# stand-in game with the crash-dump offer window, which nobody clicks in a build test. Clear the marker after each test crash.
+function Clear-DumpOffer([string]$dir) { $ini = Join-Path $dir 'W3CrashFix.ini'; if (Test-Path $ini) { $l = @(Get-Content $ini | Where-Object { $_ -notmatch '^UnknownCrashPending=' }); Set-Content $ini $l -Encoding ascii } }
 # Test: a stand-in "witcher3.exe" that is not the game (src\test_diag.c). The mod must say which game version it sees
 # ('game:' line) and - if this PC has a D3D12 device - name the caller of a descriptor heap. Since 3.0.0 the mod holds
 # no fix and reads no game code, so the tests for finding and patching the game's code are gone; the log must not
@@ -154,7 +157,7 @@ if ($code -eq 0) {
     Set-Content "$t\W3CrashFix.crash.log" 'an old crash log in the old place' -Encoding ascii
     Remove-Item 'build\Mods', 'build\DLC' -Recurse -Force -ErrorAction SilentlyContinue
     Set-Content "$t\W3CrashFix.noreport" '' -Encoding ascii
-    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
     if ($LASTEXITCODE -eq 0) { throw 'test_diag: the crash test did not crash' }
     $global:LASTEXITCODE = 0                                  # the crash was the point of this test
     $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
@@ -188,7 +191,7 @@ if ($code -eq 0) {
     # the second crash rewrites the report page and the logs; the checks further down are about the first crash
     $keep = "$t\keep-first-crash"; New-Item -ItemType Directory -Force $keep | Out-Null
     Copy-Item "$t\W3CrashFix-report.html", "$t\W3CrashFix.activity.log", $clf $keep -Force
-    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
     if ($LASTEXITCODE -eq 0) { throw 'test_diag: the crash dump test did not crash' }
     $global:LASTEXITCODE = 0
     $dmp = "$t\W3CrashFix crash report\W3CrashFix.crash.dmp"
@@ -198,6 +201,15 @@ if ($code -eq 0) {
     if (-not (Get-Content "$t\W3CrashFix.activity.log" -Raw).Contains('crash dump: written, W3CrashFix.crash.dmp')) { throw 'test_diag: the log does not say the dump was written' }
     # With a dump listed, the report page's button says "Send the crash files"
     if (-not (Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('onclick="cp(this)">Send the crash files</a>')) { throw 'test_diag: with a crash dump the report page button does not say "Send the crash files"' }
+    # 3.1.0, the dump wording (B): this crash is the same plain stand-in crash as the first one (no mods, no other
+    # files, 5.02+ game), so it counts as unknown even with the dump on. With a dump the box uses its "with a dump"
+    # wording, and the dump is not listed as optional: it is "the part that helps most for this crash", with the
+    # privacy sentence kept word for word.
+    $bRp = Get-Content "$t\W3CrashFix-report.html" -Raw
+    if (-not $bRp.Contains('Your crash log and the crash dump are the most useful things you can send. With them, we can look at what happened.')) { throw 'test_diag: the unknown-crash box (with a dump) lacks the crash-log-and-dump request' }
+    if (-not $bRp.Contains('It helps most for this crash,')) { throw 'test_diag: for an unknown crash the dump is not listed as the part that helps most' }
+    if ($bRp.Contains('optional: the crash dump')) { throw 'test_diag: for an unknown crash the dump is still listed as "optional"' }
+    if (-not $bRp.Contains("and it may contain bits of the game's memory, such as file paths with your Windows user name.")) { throw 'test_diag: the privacy sentence of the crash dump is not kept word for word' }
     "Test passed: crash dump with CrashDump=1 ($([math]::Round((Get-Item $dmp).Length / 1KB)) KB)"
     (Get-Content "$t\W3CrashFix.ini") -replace '^CrashDump=1$', 'CrashDump=0' | Set-Content "$t\W3CrashFix.ini" -Encoding ascii
     Remove-Item $dmp
@@ -208,6 +220,9 @@ if ($code -eq 0) {
     # game has no "update the game" notice to show unless its file date is older than patch 5.02. Exactly one script.
     $sp = if (Test-Path "$t\W3CrashFix-send-log.html") { Get-Content "$t\W3CrashFix-send-log.html" -Raw } else { '' }
     if (-not $sp) { throw 'test_diag: W3CrashFix-send-log.html was not written' }
+    # 3.1.0: the "sending is of no use, deleted without being analysed" notice is for games older than patch 5.02 only.
+    # The stand-in counts as 5.02 or newer, so neither page may show it. (The old-game side has no stand-in to test with.)
+    if ($sp.Contains('of no use') -or $rp.Contains('of no use')) { throw 'test_diag: the "of no use" notice for old games shows on a 5.02 game' }
     foreach ($need in 'Send the activity log', 'u.pcloud.com/#/puplink?code=', 'W3CrashFix.activity.log" onclick="cp(this)">Send the activity log</a>', 'also from a game that did not crash', 'W3CrashFix.activity.previous.log', "Copy the file's path") {
         if (-not $sp.Contains($need)) { throw "test_diag: the send page lacks '$need'" }
     }
@@ -286,7 +301,7 @@ if ($code -eq 0) {
     $many = 1..150 | ForEach-Object { 'modListTest{0:D3}_AVeryLongModFolderNameLikeRealOnes' -f $_ }
     foreach ($m in $many) { New-Item -ItemType Directory -Force "$mods\$m" | Out-Null }
     Remove-Item $clf, "$t\W3CrashFix-report.html"
-    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
     $global:LASTEXITCODE = 0
     $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
     if (-not (Test-Path "$t\W3CrashFix-report.html")) { throw 'test_diag: no report page was made although in-game mods must not switch reporting off' }
@@ -300,7 +315,67 @@ if ($code -eq 0) {
         if (-not $modLine.Contains($need)) { throw "test_diag: the summary's mods line lacks '$need' (the list must be complete)" }
     }
     if ($modLine.Contains('...') -or $modLine.Contains('more (too many')) { throw 'test_diag: the summary cut the mods list short' }
+    # 3.1.0, the unknown-crash box (negative case): this crash runs 153 in-game mods, so it is NOT unknown (unknown is
+    # only for a clean game, no mods or add-ons). The report page must therefore have no unknown-crash box at all.
+    if ((Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('This crash is new to us')) { throw 'test_diag: a modded crash (153 mods) shows the unknown-crash box (it must not - unknown is only for a clean game)' }
     Remove-Item $mods, $dlc -Recurse -Force
+    # 3.1.0 add-on hint: a crash inside a stand-in tw3se.dll (built from src\test_addon.c, named tw3se.dll, with a
+    # version resource) must be named in the call stack, and the verdict must carry the hint for the version that is
+    # in the add_on_hints table (1.4.4.0) but NOT for one that is not (1.4.5.0 - the hint must not reach a player
+    # who already updated). The crash sits inside tw3se.dll, so the "Files in the call stack:" line reads
+    # "tw3se.dll <version>", which is exactly what the hint check in w3crashfix.c matches.
+    function Build-VersionedAddOn([string]$ver) {
+        # 1.4.4.0 uses the committed resource (src\test_addon.rc); any other version (the negative case, 1.4.5.0)
+        # is generated into the build folder, because two .rc files cannot share a name in src\.
+        if ($ver -eq '1.4.4.0') { $rc = 'src\test_addon.rc' }
+        else {
+            $rc = "build\test\addon\tw3se_$($ver -replace '\.','_').rc"
+            New-Item -ItemType Directory -Force (Split-Path $rc) | Out-Null
+            $v = $ver.Split('.')
+            $text = @"
+1 VERSIONINFO
+FILEVERSION  $($v[0]), $($v[1]), $($v[2]), $($v[3])
+PRODUCTVERSION $($v[0]), $($v[1]), $($v[2]), $($v[3])
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "W3CrashFix test add-on (stand-in for tw3se.dll)"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+"@
+            [IO.File]::WriteAllText($rc, $text)
+        }
+        Run @cc -shared -o "$t\tw3se.dll" src\test_addon.c src\test_addon.def $rc
+    }
+    function CrashAddon([string]$ver) {
+        Build-VersionedAddOn $ver
+        Set-Content "$t\W3CrashFix.ini" "[W3CrashFix]`r`nLicenseAccepted=$licId`r`nOpenReportPage=0" -Encoding ascii
+        Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+        $cl = ''
+        & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashaddon | Out-Null
+        if ($LASTEXITCODE -eq 0) { throw "test_diag: the add-on hint test ($ver) did not crash" }
+        $global:LASTEXITCODE = 0
+        $clf = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
+        if (Test-Path $clf) { $cl = Get-Content $clf -Raw }
+        return $cl
+    }
+    # positive case: tw3se.dll 1.4.4.0 is in the table
+    $clA = CrashAddon '1.4.4.0'
+    if ($clA -notmatch 'Files in the call stack: [^\r\n]*tw3se\.dll 1\.4\.4\.0') { throw 'test_diag: with tw3se.dll 1.4.4.0 the crash log does not list "tw3se.dll 1.4.4.0" in the call stack' }
+    if ($clA -notmatch 'The script extender tw3se\.dll 1\.4\.4\.0 is in the call stack') { throw 'test_diag: with tw3se.dll 1.4.4.0 the verdict does not carry the add-on hint' }
+    # negative case: tw3se.dll 1.4.5.0 is not in the table - no hint
+    $clB = CrashAddon '1.4.5.0'
+    if ($clB -notmatch 'Files in the call stack: [^\r\n]*tw3se\.dll 1\.4\.5\.0') { throw 'test_diag: with tw3se.dll 1.4.5.0 the crash log does not list "tw3se.dll 1.4.5.0" in the call stack' }
+    if ($clB -match 'The script extender tw3se\.dll 1\.4\.4\.0 is in the call stack') { throw 'test_diag: with tw3se.dll 1.4.5.0 the verdict carries the add-on hint (it must not - only the exact version in the table)' }
+    Remove-Item "$t\tw3se.dll" -ErrorAction SilentlyContinue
+    'Test passed: add-on hint (tw3se.dll 1.4.4.0 yes, 1.4.5.0 no)'
     # A personalised report id (since 1.6.2): kept as the user wrote it. One with characters that are not allowed is
     # replaced by a new random id. Release builds only: test builds always use 1337testlulz.
     if (-not $CrashTest) {
@@ -313,7 +388,7 @@ if ($code -eq 0) {
             $ini = Get-Content "$t\W3CrashFix.ini" -Raw
             Set-Content "$t\W3CrashFix.ini" ($ini -replace '(?m)^ReportId=.*$', "ReportId=$($case[0])") -Encoding ascii -NoNewline
             Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
-            & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null
+            & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
             $global:LASTEXITCODE = 0
             $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
             $now = IniVal "$t\W3CrashFix.ini" 'ReportId'
@@ -369,6 +444,42 @@ if ($code -eq 0) {
     $enterOut = & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" enter
     if ($LASTEXITCODE) { throw "test_diag: the Enter key test failed (exit $LASTEXITCODE): $enterOut" }
     if ((IniVal "$lic\W3CrashFix.ini" 'LicenseAccepted') -ne $licId) { throw 'test_diag: Enter after 3 seconds did not accept the license' }
+    # 3.1.0, the crash-dump offer (added 30 Nov 2026 at Onno's go, "Yes, add the tests"). The test program presses the
+    # real buttons (stand-in modes "dumpyes" / "dumpno"), and checks that the game's window waits for the answer.
+    # (1) an unknown crash (the stand-in has no mods and no other files) leaves UnknownCrashPending=1;
+    # (2) "No" writes 0 and leaves CrashDump off; (3) after "No" the offer does not come back;
+    # (4) "Yes" switches CrashDump on; (5) with CrashDump already on, the offer is not shown.
+    function Set-DumpIni($pending, $dump) { Set-Content "$lic\W3CrashFix.ini" "[W3CrashFix]`r`nLicenseAccepted=$licId`r`nOpenReportPage=0`r`nCrashDump=$dump$(if ($pending -ne '') { "`r`nUnknownCrashPending=$pending" })" -Encoding ascii }
+    Set-DumpIni '' '0'
+    & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" crash | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw 'test_diag: the crash-dump offer test: the stand-in did not crash' }
+    $global:LASTEXITCODE = 0
+    if ((IniVal "$lic\W3CrashFix.ini" 'UnknownCrashPending') -ne '1') { throw 'test_diag: an unknown crash did not write UnknownCrashPending=1' }
+    # 3.1.0, the unknown-crash box (positive case): this crash IS unknown (no mods, no other files, 5.02+ game), so the
+    # report page must show the box of its own, after the verdict and before "The file to send" (no dump yet, so the
+    # "crash log is the most useful thing" wording, and "optional" is not a word anywhere - there is no dump listed).
+    $uRp = if (Test-Path "$lic\W3CrashFix-report.html") { Get-Content "$lic\W3CrashFix-report.html" -Raw } else { '' }
+    if (-not $uRp) { throw 'test_diag: the unknown-crash report page was not made (W3CrashFix-report.html missing)' }
+    if (-not $uRp.Contains('<div class="u"><b>This crash is new to us.</b>')) { throw 'test_diag: an unknown crash does not show its own box on the report page' }
+    if (-not $uRp.Contains('Your crash log is the most useful thing you can send. With it, we can look at what happened.')) { throw 'test_diag: the unknown-crash box (no dump) lacks the crash-log request' }
+    if ($uRp.Contains('This crash is known')) { throw 'test_diag: an unknown crash shows the known-crash box (it must not)' }
+    $o = & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" dumpno
+    if ($LASTEXITCODE) { throw "test_diag: the crash-dump offer did not appear or did not hold the game for No (exit $LASTEXITCODE): $o" }
+    $ll = Get-Content "$lic\W3CrashFix.activity.log" -Raw
+    if (-not $ll.Contains('crash dumps: left off by the offer')) { throw 'test_diag: No did not log "crash dumps: left off by the offer"' }
+    if ((IniVal "$lic\W3CrashFix.ini" 'UnknownCrashPending') -ne '0' -or (IniVal "$lic\W3CrashFix.ini" 'CrashDump') -ne '0') { throw 'test_diag: No did not leave UnknownCrashPending=0 and CrashDump=0' }
+    & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" dumpno | Out-Null      # no offer due: the game's window is not held, so the stand-in ends with 5
+    if ($LASTEXITCODE -ne 5 -or (Get-Content "$lic\W3CrashFix.activity.log" -Raw).Contains('crash dumps:')) { throw "test_diag: the crash-dump offer came back after No (exit $LASTEXITCODE)" }
+    $global:LASTEXITCODE = 0
+    Set-DumpIni '1' '0'
+    $o = & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" dumpyes
+    if ($LASTEXITCODE) { throw "test_diag: the crash-dump offer did not appear or did not hold the game for Yes (exit $LASTEXITCODE): $o" }
+    if (-not (Get-Content "$lic\W3CrashFix.activity.log" -Raw).Contains('crash dumps: switched on by the offer')) { throw 'test_diag: Yes did not log "crash dumps: switched on by the offer"' }
+    if ((IniVal "$lic\W3CrashFix.ini" 'CrashDump') -ne '1' -or (IniVal "$lic\W3CrashFix.ini" 'UnknownCrashPending') -ne '0') { throw 'test_diag: Yes did not write CrashDump=1 and UnknownCrashPending=0' }
+    Set-DumpIni '1' '1'
+    & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" dumpno | Out-Null      # crash dumps already on: no offer, the game's window is not held (exit 5)
+    if ($LASTEXITCODE -ne 5 -or (Get-Content "$lic\W3CrashFix.activity.log" -Raw).Contains('crash dumps:')) { throw "test_diag: the crash-dump offer appeared although CrashDump=1 (exit $LASTEXITCODE)" }
+    $global:LASTEXITCODE = 0
     # Decline: the mod's file is renamed and the settings file goes (here it holds a report id from an earlier acceptance).
     Set-Content "$lic\W3CrashFix.ini" "[W3CrashFix]`r`nReportId=0123456789ABCDEF" -Encoding ascii
     & "$lic\witcher3.exe" "$PWD\$lic\W3CrashFix.asi" decline | Out-Null
@@ -378,7 +489,7 @@ if ($code -eq 0) {
     if (Test-Path "$lic\W3CrashFix.ini") { throw 'test_diag: Decline did not remove W3CrashFix.ini' }
     if (-not $ll.Contains('license: declined - the mod''s file was renamed')) { throw 'test_diag: license log lacks the decline line' }
     if ($ll.Contains('hooks installed') -or $ll.Contains('crash handler')) { throw 'test_diag: the mod started working although the license was declined' }
-    'Test passed: diagnostic, caller names, crash report, report id, in-game mods, settings file and license dialog'
+    'Test passed: diagnostic, caller names, crash report, report id, in-game mods, settings file, license dialog and crash-dump offer'
 } elseif ($code -eq 3) { 'Test passed: diagnostic (no D3D12 device here, caller names not tested)' }
 else { throw "test_diag exited with $code`: $out" }
 

@@ -46,16 +46,16 @@ W3CrashFix reports crashes. It does not fix them. A report can tell you where to
 - **DX12 mode only.** The DX11 executable (`bin\x64`) is not covered.
 - **Any store version.** Since 3.0.0 the mod no longer looks for particular game code, so it no longer depends on the store. It was made and tested on the Steam version.
 
-**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.0.1-5.0.17` is mod version 3.0.1, tested with game version 5.0.17 (5.02 Steam).
+**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.1.0-5.0.17` is mod version 3.1.0, tested with game version 5.0.17 (5.02 Steam).
 
 ### Tested with
 
 - The Witcher 3: Wild Hunt Remastered, Steam version, 5.0.17 (5.02 Steam), DirectX 12.
 - Ryzen 9 9950X3D, 64 GB RAM, RTX 5090 (32 GB), Windows 11, NVIDIA drivers 32.0.16.2114 and 32.0.16.2135.
-- 4K, borderless window, HDR, VSync on, 60 fps limit (applies to the base frame rate).
+- 4K, exclusive fullscreen, HDR, VSync on, 60 fps limit (applies to the base frame rate).
 - All graphics settings at maximum, path tracing on, NVIDIA HairWorks on.
 - DLSS 5 in Quality mode with Ray Reconstruction and dynamic frame generation, through the RenoDX DLSS add-on by ShortFuse (build 2026-10-16) with ReShade 6.8.0, in DLSS-NR mode, with `nvngx_dlssnr.dll` 310.8.SF. Installed with DLSS5oneclick.
-- Other mods: Improved Horse Controls.
+- Other mods: Improved Horse Controls, Fast Pause Menu, Smooth Menus.
 
 Other ways of installing DLSS 5 (for example DLSS Manager) are untested.
 
@@ -65,7 +65,7 @@ W3CrashFix changes no game files, no scripts and no game code, so it should work
 
 **A crash report names your mods.** In-game mods are the ones the game itself loads: the folders in the game's `Mods` folder, and add-ons in its `DLC` folder. The mod notes their folder names at the start of its log, and a crash report lists them. Nothing is switched off because of a mod. The log and the crash report also list the other DLL and ASI files loaded from the game folder that are not the game's own (an ASI loader, ReShade, RenoDX, DLSS add-ons, a script extender, other ASI plugins), with their versions.
 
-**When another mod is the likely cause, the report says so.** If a file that is not part of the game or Windows is in the call stack of the crash, the verdict names it and says the crash is most likely caused by that mod or add-on. If the game runs mods but none of them is in the call stack, the verdict says another mod is a likely cause and gives the numbers. In both cases the author of that mod is the one to ask. We don't investigate crashes of modded games.
+**When another mod is the likely cause, the report says so.** If a file that is not part of the game or Windows is in the call stack of the crash, the verdict names it and says the crash is most likely caused by that mod or add-on. If the game runs mods but none of them is in the call stack, the verdict says another mod is a likely cause and gives the numbers. In both cases the author of that mod is the one to ask. For an add-on version that shows up in several players' reports (so far the script extender tw3se.dll 1.4.4.0), the verdict also names that version and suggests checking for a newer one. We don't investigate crashes of modded games.
 
 ## Installation
 
@@ -108,7 +108,7 @@ The installer shows your game version, and says so when it is older than patch 5
 Start the game and accept the license if the window appears (see below). Then open the mod's activity log, `<game folder>\bin\x64_dx12\W3CrashFix.activity.log`. It should contain:
 
 ```
-==== W3CrashFix 3.0.1-5.0.17 (...) loaded, pid ... ====
+==== W3CrashFix 3.1.0-5.0.17 (...) loaded, pid ... ====
 game: exe timestamp ... (patch 5.02 or newer)
 hooks installed: yes (...)
 ```
@@ -134,7 +134,7 @@ DefaultsSet=3
 - `OpenReportPage`: set it to `0` if nothing should open after a crash. The crash log is still saved.
 - `GpuCrashDetails`: set it to `1` if you want more detail after a "Gpu Crash for unknown reasons": the crash log then also says which work your graphics card had not finished, and where on the card a bad memory access happened, if any. It is off by default and may cost a little frame rate on some PCs. A change takes effect at the next game start. Every crash log says whether the graphics card was still working and, if not, why Windows stopped it, also with this setting off.
 - `DefaultsSet`: written by the mod to remember which default settings your file has already been given. Leave it as it is.
-- `CrashDump`: set it to `1` to also save a crash dump, `W3CrashFix.crash.dmp`, next to the crash log. A dump shows what the game was working on when it crashed, much more than the log can. It can contain bits of the game's memory, such as file paths with your Windows user name, so it is off by default and you choose whether to send it. Expect a few MB up to a few tens of MB.
+- `CrashDump`: set it to `1` to also save a crash dump, `W3CrashFix.crash.dmp`, next to the crash log. A dump shows what the game was working on when it crashed, much more than the log can. It can contain bits of the game's memory, such as file paths with your Windows user name, so it is off by default and you choose whether to send it. Expect a few MB up to a few tens of MB. After an unknown crash the mod offers to switch this on at the next game start; you can turn it off again here at any time.
 
 ### The license window
 
@@ -162,7 +162,9 @@ The mod notices a crash and helps you report it:
 
 - It writes what crashed (file and offset) into its activity log.
 - It saves the crashed session as `W3CrashFix.crash.log`, in a folder of its own next to the mod: `W3CrashFix crash report`. The file starts with a short summary: the date and time of the crash, mod version, a random report id, the in-game mods that were enabled and the other DLL and ASI files that were loaded, whether the game is patch 5.02 or newer, the crash address with the call stack and the processor's registers, the graphics card with its driver and state, the game's graphics settings, heap counts, memory, and the verdict. Only a newer crash overwrites that file. The report page shows the date and time of the crash too; opened again more than an hour later, it says it belongs to an older crash, so an old log isn't mistaken for a new one.
-- It opens a small folder window on that folder, in the lower right corner of your screen, and then a report page, `W3CrashFix-report.html`, in your browser. The page shows the verdict and has one button, **Send the crash log** (**Send the crash files** when a crash dump was saved too).
+- It opens a small folder window on that folder, in the lower right corner of your screen, and then a report page, `W3CrashFix-report.html`, in your browser. The page shows the verdict and has one button, **Send the crash log** (**Send the crash files** when a crash dump was saved too). When a crash is a known one, or one we do not know yet, the page says so in a box of its own.
+
+**An unknown crash.** When the report's verdict says the crash is one we do not know yet (W3CrashFix says this only on a game without other mods or add-ons), the most useful help is to send the crash log with the button on the report page. The next time you start the game, W3CrashFix will ask whether to switch on a crash dump, so that if the same crash happens again it comes with more to look at. A dump can contain bits of the game's memory (see `CrashDump` under [Settings](#settings)), so you choose whether to turn it on. The report page shows such a crash in a box of its own, "This crash is new to us", and a crash dump saved with it is listed as the part that helps most. If you closed the page without sending, the window at the next game start says where the crash log still is.
 
 **Sending a report.** The button opens an upload page of the author's online storage (pCloud) and copies the crash log's path at the same time. On that page, click **Click Here to Add Files**, press Ctrl+V in the window that opens, and then Enter. Or drag the crash log from the small folder window onto the page; that window asks Windows to keep it on top. Then type any name you like (a made-up one is fine) and click Upload. You don't need an account. Sent the wrong file by mistake? No problem: anything that isn't a W3CrashFix log or crash dump is deleted. You can just send the right file afterwards.
 
@@ -205,7 +207,15 @@ The bug was in the case where the GPU keeps up with the CPU. A page's last fence
 
 ## Changelog
 
-The name after a line says whose idea it was: Havoc's, Claude's, or something a player's log showed.
+The name after a line says whose idea it was: Havoc's, Claude's, Qwen's, or something a player's log showed.
+
+### 3.1.0-5.0.17
+
+- Crash report: for an **unknown crash** (one W3CrashFix does not recognise, on a game without other mods or add-ons), the verdict asks you to send the crash log and says the next game start will offer to switch on a crash dump, so the same crash again comes with more to look at. The report page shows this crash in a box of its own, "This crash is new to us"; when a crash dump was saved with it, it is not listed as optional but as the part that helps most for this crash. - Havoc, Claude
+- A small window at the next game start, shown before the game's window, offers to switch on **`CrashDump`** after an unknown crash. It says in plain words what a dump is and that it can contain bits of the game's memory, and that you can switch it off again in `W3CrashFix.ini`; nothing is sent automatically. It also says where the crash log of that crash still is (through the report page `W3CrashFix-report.html` in the game's `bin\x64_dx12` folder), so a log not sent at the crash can still be sent. A "no" is asked again only after another unknown crash. - Havoc, Claude
+- README and description: for an unknown crash, the most useful help is to send the crash log and, when the game offers it, to switch on the crash dump. - Havoc
+- On a game older than patch 5.02, the crash report page and the send page now say plainly that sending is of no use: files from older game versions are deleted without being analysed. The mod itself keeps working there, and the report stays yours to read. - Havoc
+- Crash report: when a known version of an add-on is in the call stack (so far **tw3se.dll 1.4.4.0**, the script extender), the verdict says which version that is and asks you to check for a newer one for patch 5.02. The verdict already names the file and points you to its author; this adds that exact version. - Havoc, Claude, from players' logs
 
 ### 3.0.1-5.0.17
 
@@ -404,7 +414,8 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 - `src\w3crashfix.c`: the mod.
 - `src\w3cf_license.h`: the license text as shown to the user, shared by the mod and the installer.
 - `src\test_harness.c`: loads the DLL outside the game and exercises the D3D12 hooks.
-- `src\test_diag.c`: test for the game version line, the caller names in the log, the crash report, the settings file and the license window. `build.ps1` builds and runs it.
+- `src\test_diag.c`: test for the game version line, the caller names in the log, the crash report, the settings file, the license window and the crash-dump offer. `build.ps1` builds and runs it.
+- `src\test_addon.c`, `src\test_addon.def`, `src\test_addon.rc`: a stand-in add-on (named `tw3se.dll` in the test) that crashes on purpose, for the add-on hint test.
 - `src\installer.c`, `src\installer.rc`, `src\installer.manifest`: the installer. Both mod files are embedded in it.
 - `src\installer-icon.svg`, `src\installer.ico`: the installer's icon, the cat from the project's banner.
 
@@ -424,9 +435,17 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 
 > I'm Havoc, just a guy trying out vibe coding for the first time: I describe what I want, and an AI writes the code. W3CrashFix is a side project that I made with Claude, and it works far better than I ever expected.
 
-The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. Everything was tested over many hours of play before publishing.
+The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. Everything was tested over many hours of play before publishing.
 
 **Who did what.** The bug was only found because I let Claude analyse my crash dumps, and the technical explanations in this README were drafted by Claude. Since version 1.0.0, most changes were my ideas and every decision was mine; Claude worked out the details and wrote the code. For example, I wanted the mod to open the crash log after a crash and let players send it to me; showing that in a single browser page was Claude's idea, so a crashing game opens one window instead of several.
+
+**Who wrote what.** The changelog credits ideas. This is who wrote the code and the texts:
+
+- **Up to 3.0.1:** Claude wrote all code and texts. Havoc decided what was made, tested every build in the game, and changed wording where it didn't sound right.
+- **3.1.0:**
+  - Qwen wrote the first version of: the request in the verdict after an unknown crash, the window that offers a crash dump at the next game start, the box "This crash is new to us" on the report page, the add-on hint with its test, and the README and Nexus texts for these.
+  - Claude reviewed and corrected all of Qwen's work, and wrote: the notice for games older than patch 5.02, the tests for the window's buttons, the final text and size of the window, and the new banner text.
+  - Havoc decided what went in, tested each test build in the game, and chose the final wording on the report page.
 
 ## Support
 
