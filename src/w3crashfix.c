@@ -6,8 +6,8 @@
 // left out entirely (Onno, 26 Nov 2026: "newer versions should leave the original fix out entirely as it's obsolete").
 // What remains: when the game crashes, whatever the cause, the mod saves a crash report on the player's PC and shows
 // a page that explains it. It also logs descriptor heap statistics to W3CrashFix.activity.log next to the module.
-// Built as dinput8.dll (standalone proxy) or W3CrashFix.asi (for Ultimate ASI Loader). The mod changes no game code
-// and no file of the game.
+// Built as dinput8.dll (standalone proxy) or W3CrashFix.asi (for Ultimate ASI Loader). The mod changes no file of the
+// game; in memory it changes game code in one place only, the game bug guard (3.2.0; see there).
 
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -142,7 +142,9 @@ static void event_add(const char *fmt, ...) {
     InterlockedIncrement(&g_evCount);
     logf("event: %s", g_ev[i].s);
 }
+static void sg_watch(void);                          // the game bug guard's log lines (see there)
 static void watch_events(void) {
+    sg_watch();
     // graphics memory: a window of the last 15 samples (30 s); a change of 1 GB or more inside it is one event
     static unsigned long long mb[15]; static DWORD at[15]; static int n;
     if (g_adapter) {
@@ -419,7 +421,8 @@ static int patch(void **slot, void *fn, void **orig) {
 // ---------------------------------------------------------------- the game version
 // Until 2.3.0 this part held THE FIX: a replacement for the game's descriptor page allocator function, the search
 // for that code in other game builds, and a diagnostic for builds it did not know. All of it is gone since 3.0.0:
-// game patch 5.02 recycles an idle page itself, so the fix is obsolete, and this mod no longer touches game code.
+// game patch 5.02 recycles an idle page itself, so the fix is obsolete. (Since 3.2.0 it touches game code again,
+// in one place: the game bug guard below, for a different game bug.)
 // What is left is one question, answered from the executable's build date: is this game older than patch 5.02?
 // Then it still has the leak, and the log and the crash report say so, with what to do (update the game; 2.3.0 is
 // the last version that carries the fix). No game code is read for this, only the date in the file's header.
@@ -452,6 +455,163 @@ static void game_version(void) {
     }
 }
 
+// ---------------------------------------------------------------- game bug guard (3.2.0; Onno, 3 Dec 2026)
+// Found in Onno's crash dump of 3 Dec 2026 (witcher3.exe+0x1F1D509, 4 mods) and matching Arden's crash log
+// (+0x1EFB491, 35 mods): the same call chain, right after loading. Two functions of the game take a slot number that
+// counts from 1, with -1 meaning "no slot", and they check only for -1. Handed slot 0, (slot - 1) wraps to 0xFFFFFFFF
+// in 32 bits, and the entry address lands 0x1C00021B700 bytes past the table (table at object+0x21B700, entries of
+// 0x1C0 bytes): rdx was exactly that in Arden's log, and base + that in Onno's dump. A game bug, not a mod's.
+// The guard makes slot 0 take the game's own "no slot" path, which in both functions is a plain return:
+//   A  witcher3.exe+0x1EFB0A0  cmp r8d,-1 / je ret    (its callee faults at +0x1F1D509)
+//   B  witcher3.exe+0x1EFB470  cmp edx,-1 / je ret    (faults at +0x1EFB491)
+// The first instructions of each function become a jump to a small stub near the game (within 2 GB, so a 5-byte
+// jump reaches it), which checks -1 as before, then 0 (counted, with the caller's address, then return), and else
+// jumps back into the function. Patched only if the code bytes are exactly those of game 5.0.17 (patch 5.02), at
+// mod start, before the game loads anything. GameBugGuard=0 in W3CrashFix.ini leaves the game untouched.
+// To tell whether it works (Onno: "just like with the heap leak, we need to be able to tell if this fix works"):
+// the log says at start whether it is on, and every skipped read gets a line within 2 seconds ("game bug guard:
+// skipped ..."), with the count and the caller, also among the "Before the crash" events. Test builds: F10 / F11.
+#define SG_A        0x1EFB0A0u                       // function A: (object, index, slot counted from 1, ...)
+#define SG_A_CONT   0x1EFB0AAu                       // A after its "cmp r8d,-1 / je ret"
+#define SG_A_FAULT  0x1F1D509u                       // where A's slot-0 call crashes (in the function A calls)
+#define SG_B        0x1EFB470u                       // function B: (object, slot counted from 1, index, ...)
+#define SG_B_CONT   0x1EFB47Bu                       // B after its "mov r10d,r8d / mov r11d,r9d / cmp edx,-1 / je ret"
+#define SG_B_FAULT  0x1EFB491u                       // where B's slot-0 read crashes
+static const unsigned char sg_codeA[] = {            // +0x1EFB0A0 .. +0x1EFB0FE, up to the call of +0x1F1D500
+    0x41,0x83,0xf8,0xff,0x0f,0x84,0x98,0x00,0x00,0x00,0x57,0x48,0x83,0xec,0x20,0x49,
+    0x8b,0xf9,0x4c,0x8b,0xc9,0x83,0xfa,0xff,0x0f,0x84,0x7f,0x00,0x00,0x00,0x8b,0xc2,
+    0x48,0x89,0x5c,0x24,0x30,0x48,0x89,0x6c,0x24,0x38,0x48,0x89,0x74,0x24,0x40,0x48,
+    0x8d,0x2c,0x80,0x48,0xc1,0xe5,0x07,0x48,0x03,0xe9,0x41,0x8d,0x48,0xff,0x48,0x81,
+    0xc1,0x45,0x13,0x00,0x00,0x48,0x69,0xf1,0xc0,0x01,0x00,0x00,0x48,0x8d,0x8d,0x00,
+    0xb3,0x21,0x00,0x49,0x03,0xf1,0x48,0x8b,0xd6,0xe8,0x02,0x24,0x02,0x00 };
+static const unsigned char sg_codeAf[] = {           // +0x1F1D500 .. +0x1F1D511, the read that faults at +0x1F1D509
+    0x8b,0x41,0x5c,0x4c,0x8b,0xda,0x4c,0x8b,0xc9,0x44,0x8b,0x94,0x82,0xb8,0x00,0x00,0x00 };
+static const unsigned char sg_codeB[] = {            // +0x1EFB470 .. +0x1EFB49D, including the read at +0x1EFB491
+    0x45,0x8b,0xd0,0x45,0x8b,0xd9,0x83,0xfa,0xff,0x74,0x48,0x41,0x83,0xfa,0xff,0x74,
+    0x42,0xff,0xca,0x48,0x81,0xc2,0x45,0x13,0x00,0x00,0x48,0x69,0xd2,0xc0,0x01,0x00,
+    0x00,0x8b,0x84,0x0a,0x00,0x01,0x00,0x00,0x44,0x3b,0xd0,0x73,0x26 };
+typedef struct { volatile LONG cntA, cntB; void *volatile lastA, *volatile lastB; } SgData;
+static SgData *g_sg;                                 // the stubs' counters (written by the stubs themselves)
+static int g_sgKnown;                                // this witcher3.exe has the two functions: the crash addresses mean this bug
+static int g_sgOn;                                   // the guard is installed
+static const char *g_sgState = "not checked";        // for the crash log
+static int sg_rel(unsigned char *at, const unsigned char *next, const void *target) {
+    long long d = (const unsigned char *)target - next;
+    if (d < -0x7FFFFFFFll || d > 0x7FFFFFFFll) return 0;
+    int v = (int)d; memcpy(at, &v, 4);
+    return 1;
+}
+static unsigned char *sg_alloc_near(void) {          // two pages within 2 GB of the game: code, then data
+    unsigned char *b = g_base;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    ULONG_PTR lo = (ULONG_PTR)b > 0x70000000u ? (ULONG_PTR)b - 0x70000000u : 0x10000u;
+    for (ULONG_PTR a = ((ULONG_PTR)b & ~(ULONG_PTR)0xFFFF) - 0x10000; a > lo; a -= 0x10000) {
+        void *p = VirtualAlloc((void *)a, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return (unsigned char *)p;
+    }
+    ULONG_PTR end = ((ULONG_PTR)b + nt->OptionalHeader.SizeOfImage + 0xFFFF) & ~(ULONG_PTR)0xFFFF;
+    for (ULONG_PTR a = end; a < end + 0x70000000u; a += 0x10000) {
+        void *p = VirtualAlloc((void *)a, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) return (unsigned char *)p;
+    }
+    return NULL;
+}
+static int sg_jump(unsigned char *site, size_t n, unsigned char *stub) {   // site: jmp stub, the rest int3
+    unsigned char j[16]; memset(j, 0xCC, sizeof j);
+    j[0] = 0xE9;
+    if (n > sizeof j || !sg_rel(j + 1, site + 5, stub)) return 0;
+    DWORD old;
+    if (!VirtualProtect(site, n, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    memcpy(site, j, n);
+    VirtualProtect(site, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, n);
+    return 1;
+}
+static void sg_install(int wanted) {
+    if (!g_base) { g_sgState = "not this program"; return; }
+    g_sgKnown = readable(g_base + SG_A, sizeof sg_codeA) && !memcmp(g_base + SG_A, sg_codeA, sizeof sg_codeA)
+             && readable(g_base + SG_A_FAULT - 9, sizeof sg_codeAf) && !memcmp(g_base + SG_A_FAULT - 9, sg_codeAf, sizeof sg_codeAf)
+             && readable(g_base + SG_B, sizeof sg_codeB) && !memcmp(g_base + SG_B, sg_codeB, sizeof sg_codeB);
+    if (!g_sgKnown) { g_sgState = "off (this game version's code differs from 5.0.17)"; logf("game bug guard: not installed - the game's code is not that of 5.0.17 (patch 5.02)"); return; }
+    if (!wanted) { g_sgState = "off (GameBugGuard=0)"; logf("game bug guard: off (GameBugGuard=0 in W3CrashFix.ini) - the game's code is not touched"); return; }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g_sgState = "off (no memory near the game)"; logf("game bug guard: not installed - no memory within 2 GB of the game"); return; }
+    SgData *d = (SgData *)(m + 0x1000);
+    unsigned char *sa = m, *sb = m + 64;
+    static const unsigned char stubA[] = {
+        0x41,0x83,0xF8,0xFF,            //  0 cmp r8d,-1
+        0x74,24,                        //  4 je 30 (the game's own "no slot": return)
+        0x45,0x85,0xC0,                 //  6 test r8d,r8d
+        0x75,20,                        //  9 jne 31 (a real slot: back into the game)
+        0x48,0x8B,0x04,0x24,            // 11 mov rax,[rsp]          the caller
+        0x48,0x89,0x05,0,0,0,0,         // 15 mov [rip+lastA],rax
+        0xF0,0xFF,0x05,0,0,0,0,         // 22 lock inc dword [rip+cntA]
+        0xC3,                           // 29 ret                    slot 0: skipped like "no slot"
+        0xC3,                           // 30 ret
+        0xFF,0x25,0,0,0,0 };            // 31 jmp [rip+0] -> witcher3.exe+SG_A_CONT (the 8 bytes at 37)
+    static const unsigned char stubB[] = {
+        0x45,0x8B,0xD0,                 //  0 mov r10d,r8d           (the two instructions the jump replaced)
+        0x45,0x8B,0xD9,                 //  3 mov r11d,r9d
+        0x83,0xFA,0xFF,                 //  6 cmp edx,-1
+        0x74,23,                        //  9 je 34
+        0x85,0xD2,                      // 11 test edx,edx
+        0x75,20,                        // 13 jne 35
+        0x48,0x8B,0x04,0x24,            // 15 mov rax,[rsp]
+        0x48,0x89,0x05,0,0,0,0,         // 19 mov [rip+lastB],rax
+        0xF0,0xFF,0x05,0,0,0,0,         // 26 lock inc dword [rip+cntB]
+        0xC3,                           // 33 ret
+        0xC3,                           // 34 ret
+        0xFF,0x25,0,0,0,0 };            // 35 jmp [rip+0] -> witcher3.exe+SG_B_CONT (the 8 bytes at 41)
+    memcpy(sa, stubA, sizeof stubA);
+    memcpy(sb, stubB, sizeof stubB);
+    void *ca = g_base + SG_A_CONT, *cb = g_base + SG_B_CONT;
+    memcpy(sa + 37, &ca, 8); memcpy(sb + 41, &cb, 8);
+    int ok = sg_rel(sa + 18, sa + 22, (void *)&d->lastA) && sg_rel(sa + 25, sa + 29, (void *)&d->cntA)
+          && sg_rel(sb + 22, sb + 26, (void *)&d->lastB) && sg_rel(sb + 29, sb + 33, (void *)&d->cntB);
+    DWORD old;
+    ok = ok && VirtualProtect(m, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), m, 0x1000);
+    g_sg = d;
+    if (ok) ok = sg_jump(g_base + SG_A, 10, sa);
+    if (ok) ok = sg_jump(g_base + SG_B, 11, sb);      // if A was patched and B not, A still works on its own
+    g_sgOn = ok;
+    g_sgState = ok ? "on" : "off (patching failed)";
+    logf(ok ? "game bug guard: on - slot 0 in the game's functions at witcher3.exe+0x%X and +0x%X is skipped like \"no slot\" (stubs at %p); each skip is logged"
+            : "game bug guard: could not be installed (functions at witcher3.exe+0x%X and +0x%X, memory at %p, error %lu)",
+         SG_A, SG_B, (void *)m, GetLastError());
+}
+static void sg_caller(void *a, char *out, size_t n) {
+    HMODULE h = NULL; wchar_t w[MAX_PATH]; char name[64] = "?";
+    if (a && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)a, &h)
+        && GetModuleFileNameW(h, w, MAX_PATH)) {
+        wchar_t *s = wcsrchr(w, L'\\');
+        WideCharToMultiByte(CP_UTF8, 0, s ? s + 1 : w, -1, name, sizeof name, NULL, NULL);
+        snprintf(out, n, "%s+0x%llX", name, (unsigned long long)((unsigned char *)a - (unsigned char *)h));
+    } else snprintf(out, n, "%p", a);
+}
+// Called every 2 seconds (watch_events) and on the crash path: one line per function that skipped since the last look.
+static void sg_watch(void) {
+    static LONG seenA, seenB;
+    if (!g_sg) return;
+    LONG a = g_sg->cntA, b = g_sg->cntB;
+    char c[96];
+    // The full line in the log; a short one among the events (their text holds 120 characters)
+    if (a != seenA) {
+        sg_caller(g_sg->lastA, c, sizeof c);
+        logf("game bug guard: skipped slot 0 in witcher3.exe+0x%X %ld time(s) since the last check (%ld this session), last called from %s - without the guard the game would most likely have crashed at +0x%X",
+             SG_A, a - seenA, a, c, SG_A_FAULT);
+        event_add("game bug guard skipped a bad read (A, %ld this session)", a);
+        seenA = a;
+    }
+    if (b != seenB) {
+        sg_caller(g_sg->lastB, c, sizeof c);
+        logf("game bug guard: skipped slot 0 in witcher3.exe+0x%X %ld time(s) since the last check (%ld this session), last called from %s - without the guard the game would most likely have crashed at +0x%X",
+             SG_B, b - seenB, b, c, SG_B_FAULT);
+        event_add("game bug guard skipped a bad read (B, %ld this session)", b);
+        seenB = b;
+    }
+}
+
 // ---------------------------------------------------------------- crash report
 // When the game crashes, the mod writes what crashed into the log, saves the session as W3CrashFix.crash.log with a
 // short summary on top, and writes W3CrashFix-report.html next to it and opens that page. The page shows the summary
@@ -459,7 +619,7 @@ static void game_version(void) {
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.1.0-5.0.17"
+#define W3CF_VERSION "3.2.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
@@ -640,6 +800,7 @@ static void fmt_stack(const CONTEXT *start) {
 //                              (since 2.0.0; on by default since 2.3.0; no measurable frame-rate
 //                              cost in Onno's test; see "GPU state")
 //   DefaultsSet=2              which defaults this file has been given (see load_settings); not a setting for users
+//   GameBugGuard=1             0 = the game bug guard is not installed (3.2.0; see "game bug guard")
 //   CrashDump=0                1 = a crash also writes W3CrashFix.crash.dmp, a Windows minidump (since 2.0.0; off by
 //                              default because it can hold bits of the game's memory; see "crash dump")
 // Files of earlier versions are taken over once and then removed, so nobody is asked again because of this change:
@@ -964,6 +1125,11 @@ static void ini_note_settings(void) {
           "; A dump shows much more than the log, but it can contain bits of the\r\n"
           "; game's memory, such as file paths with your Windows user name.\r\n"
           "; You choose whether to send it. Takes effect at the next game start.\r\n" },
+        { "GameBugGuard",
+          "; GameBugGuard: 1 = W3CrashFix stops a known game bug that can crash\r\n"
+          "; the game right after loading (default). Each time it does, a line\r\n"
+          "; goes into W3CrashFix.activity.log. 0 = off: the game is not touched.\r\n"
+          "; Takes effect at the next game start.\r\n" },
         { "OpenReportPage",
           "; OpenReportPage: 1 = after a crash the report page and a small folder\r\n"
           "; window open (default). 0 = nothing opens.\r\n"
@@ -1425,9 +1591,15 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         }
         logf("[CRASH] GPU state: %s", g_gpuState);
     }
+    sg_watch();                                          // a skip in the last 2 s is logged before the lines below
+    if (g_sg) logf("[CRASH] game bug guard: %s, skipped %ld + %ld time(s) this session", g_sgState, g_sg->cntA, g_sg->cntB);
+    else logf("[CRASH] game bug guard: %s", g_sgState);
 
     long long rva = g_base ? (long long)((unsigned char *)er->ExceptionAddress - g_base) : -1;
-    int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0 : -1;
+    // Known crash 0: the graphics card dropped out. Known crash 1 (3.2.0): the game bug of the game bug guard,
+    // recognised by its two crash addresses, only on the game version whose code was checked at start (g_sgKnown).
+    int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0
+           : (g_sgKnown && code == EXCEPTION_ACCESS_VIOLATION && (rva == SG_A_FAULT || rva == SG_B_FAULT)) ? 1 : -1;
     // The verdict. Since 3.0.0 W3CrashFix has no fix of its own any more (game patch 5.02 has it), so the verdict no
     // longer says whether this is "the crash W3CrashFix fixes". It says three things:
     //  - whether W3CrashFix's own code took part (since 2.0.0; Onno, 20 Nov 2026: "it should be made clearer that
@@ -1449,7 +1621,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
                  "overlay or other add-on). This crash is most likely caused by another mod or add-on, not by the game itself: "
                  "the place to ask is the author of %s.", g_crOthers, strchr(g_crOthers, ',') ? "are" : "is",
                  strchr(g_crOthers, ',') ? "those files" : "that file");
-    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && (g_modsFound > 0 || nOtherFiles > 1))
+    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && ki != 1 && (g_modsFound > 0 || nOtherFiles > 1))
         snprintf(others, sizeof others, " This game runs %d in-game mod(s) and %d other DLL or ASI file(s), so another mod or add-on is a likely "
                  "cause. W3CrashFix cannot tell which one. Does the crash also happen without them? If not, the authors of those mods are the ones to ask.",
                  g_modsFound, nOtherFiles);
@@ -1547,8 +1719,17 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
             "On a card with 8 GB of memory or less, lower texture quality and ray tracing.",
             // Onno, 26 Nov 2026: "is there a way for them to see that report natively" - Windows' own record of the drop-out
             "Windows keeps its own record of such a drop-out: press Win+R, run \"perfmon /rel\" and look for a \"Hardware error\" at the time of the crash." } },
+        // 3.2.0 (Onno, 3 Dec 2026: "known crash and guard"): the game bug of the game bug guard (see there). Seen
+        // on a game with 4 mods and on one with 35, with the same call chain, so it is not put down to mods. With the
+        // guard on it should not get this far; this is what it looks like with GameBugGuard=0 or another way in.
+        { "The game read far outside one of its own tables. Two of its functions count slots from 1 and take -1 as "
+          "\"no slot\", but sometimes, right after loading, they are handed slot 0. That is a bug in the game itself: "
+          "it has been seen on games with few mods and with many, and no mod is known to cause it.",
+          { "Load your last save again.",
+            "Keep GameBugGuard=1 in W3CrashFix.ini (the default): W3CrashFix then makes the game skip this read the way it skips \"no slot\", and writes a line in its log each time it does.",
+            "Please send this crash log with the Send button: it shows whether the guard was on." } },
     };
-    const char *gpuTip = ki < 0 ? NULL
+    const char *gpuTip = ki != 0 ? NULL
         : g_dredOn ? "The \"GPU state\" line of the crash log says why Windows stopped the graphics card and which work it had not finished."
         : "The \"GPU state\" line of the crash log says why Windows stopped the graphics card.";
     static char knownLine[1024];
@@ -1900,6 +2081,24 @@ static DWORD WINAPI crash_keys(LPVOID unused) {
         // F12 (since the test build after test58): a call through an empty function pointer, the kind of crash one
         // player's report showed (crash address 0). The call stack must then start with "0x0 (an empty address ...)"
         // and go on with the caller taken from the top of the stack (here this function), instead of "not available".
+        // F10 / F11 (3.2.0; the game bug guard, see there): the game's own function A (F10) or B (F11) is
+        // called with slot 0 on a zeroed buffer, through its real entry, so the test goes the way the bug does. With
+        // the guard on, the stub skips it and the log shows "game bug guard: skipped ..." within 2 s, and the game goes
+        // on. With GameBugGuard=0 the game crashes at +0x1F1D509 (F10) or +0x1EFB491 (F11), and the report must show
+        // the known crash. On another game version (code not that of 5.0.17) nothing is called.
+        if (((GetAsyncKeyState(VK_F10) & 0x8000) || (GetAsyncKeyState(VK_F11) & 0x8000)) && InterlockedCompareExchange(&g_testCrash, 10, 0) == 0) {
+            int fa = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+            if (!g_sgKnown) { logf("TEST: Ctrl+Alt+Shift+%s - this game's code is not that of 5.0.17; nothing done", fa ? "F10" : "F11"); g_testCrash = 0; continue; }
+            static unsigned char fake[0x21B400];             // A reads object+0x21B35C before the bad read
+            logf("TEST: Ctrl+Alt+Shift+%s - calling the game's function at witcher3.exe+0x%X with slot 0 (guard %s: %s)",
+                 fa ? "F10" : "F11", fa ? SG_A : SG_B, g_sgState,
+                 g_sgOn ? "it should be skipped and logged" : "the game should crash now, a known crash");
+            if (fa) ((void (*)(void *, int, int, void *))(void *)(g_base + SG_A))(fake, 0, 0, fake);
+            else    ((void (*)(void *, int, int, int, int, void *))(void *)(g_base + SG_B))(fake, 0, 0, 0, 0, fake);
+            logf("TEST: the call returned, the game did not crash");
+            Sleep(1000);                                     // one key press, one call
+            g_testCrash = 0;
+        }
         if ((GetAsyncKeyState(VK_F12) & 0x8000) && InterlockedCompareExchange(&g_testCrash, 7, 0) == 0) {
             logf("TEST: Ctrl+Alt+Shift+F12 - a call through an empty function pointer (crash address 0)");
             void (*volatile nothing)(void) = NULL;
@@ -2010,8 +2209,10 @@ static wchar_t g_self[MAX_PATH];                     // full path of the mod's o
 static const char g_licTitle[] = "W3CrashFix " W3CF_VERSION " - license";
 static const char g_licIntro[] =
     "W3CrashFix is free software under the GNU General Public License, version 3 or later. It comes WITHOUT ANY WARRANTY: you use it at your own risk.\r\n\r\n"
-    "It notices a crash of the game and saves a report about it on your PC. It changes no game files and no game code, "
-    "and the mod itself sends nothing over the internet.\r\n\r\n"
+    // 3.2.0: "no game code" no longer holds (the game bug guard); kept about as long as before, because the text
+    // box is 64 dialog units high. The setting that switches it off is in W3CrashFix.ini, with its note.
+    "It notices a crash of the game and saves a report about it on your PC. It changes no game files, blocks one known "
+    "game bug while the game runs, and the mod itself sends nothing over the internet.\r\n\r\n"
     "Please read the license below, then click \"OK (Apply this mod)\". To decline, tick the box at the bottom first: "
     "W3CrashFix is then switched off and removed from this game.";
 static const char g_licText[] = W3CF_LICENSE_TEXT;
@@ -2407,10 +2608,14 @@ static void start_work(void) {
     ini_note_settings();
     scan_mods();
     write_send_page();
+    // The game bug guard (see there): on unless GameBugGuard=0. Installed here, before the game loads anything.
+    char sgv[8]; ini_get(L"GameBugGuard", sgv, sizeof sgv);
+    if (!sgv[0]) ini_set(L"GameBugGuard", "1");          // visible, on by default
+    sg_install(strcmp(sgv, "0") != 0);
     guard_filter(1);
     AddVectoredExceptionHandler(1, crash_notice);
 #ifdef W3_CRASHTEST
-    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F12 = call through an empty pointer");
+    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer");
     HANDLE k = CreateThread(NULL, 0, crash_keys, NULL, 0, NULL);
     if (k) CloseHandle(k);
 #endif

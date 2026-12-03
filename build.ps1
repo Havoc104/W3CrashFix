@@ -106,7 +106,7 @@ function Clear-DumpOffer([string]$dir) { $ini = Join-Path $dir 'W3CrashFix.ini';
 # Test: a stand-in "witcher3.exe" that is not the game (src\test_diag.c). The mod must say which game version it sees
 # ('game:' line) and - if this PC has a D3D12 device - name the caller of a descriptor heap. Since 3.0.0 the mod holds
 # no fix and reads no game code, so the tests for finding and patching the game's code are gone; the log must not
-# mention a fix being active or disabled.
+# mention a fix being active or disabled. (3.2.0: the game bug guard reads two functions' bytes; see its check below.)
 $t = 'build\test\diag'
 New-Item -ItemType Directory -Force $t | Out-Null
 Remove-Item "$t\*.log" -ErrorAction SilentlyContinue
@@ -127,6 +127,11 @@ $log = if (Test-Path "$t\W3CrashFix.activity.log") { Get-Content "$t\W3CrashFix.
 if ($log -notmatch 'game: exe timestamp 0x[0-9A-F]{8}, image size 0x[0-9A-F]+ \((older than patch 5\.02|patch 5\.02 or newer)\)') { throw 'test_diag: the log lacks the game version line' }
 foreach ($gone in 'FIX DISABLED', 'ACTIVE', 'diag:', 'detour') { if ($log.Contains($gone)) { throw "test_diag: the log still mentions '$gone' (the fix is gone since 3.0.0)" } }
 if ($log.Contains('license: asking')) { throw 'test_diag: the license dialog was shown although the license was accepted in W3CrashFix.ini' }
+# 3.2.0, the game bug guard: the stand-in game is named witcher3.exe but has none of the game's code, so the guard must
+# refuse to patch (its byte check) and say so, and the setting must be written, visible and on by default.
+if ($log -notmatch "game bug guard: not installed - the game's code is not that of 5\.0\.17") { throw 'test_diag: the game bug guard did not refuse a game whose code is not that of 5.0.17' }
+if ($log -match 'game bug guard: on') { throw 'test_diag: the game bug guard patched a game whose code is not that of 5.0.17' }
+if ((IniVal "$t\W3CrashFix.ini" 'GameBugGuard') -ne '1') { throw 'test_diag: GameBugGuard=1 was not written to W3CrashFix.ini' }
 if ($code -eq 0) {
     if ($log -notmatch 'caller=witcher3\.exe\+0x[0-9A-F]+') { throw 'test_diag: heap caller was not named' }
     if ($log -notmatch 'driver: \d+\.\d+\.\d+\.\d+') { throw 'test_diag: the graphics driver version was not logged (2.0.0)' }
@@ -563,7 +568,7 @@ if (-not $CrashTest -and (Select-String -Path build\W3CrashFix.asi, build\dinput
 foreach ($f in 'build\W3CrashFix.asi', 'build\dinput8.dll') {
     if (-not (Select-String -Path $f -Pattern 'license: asking the user' -Encoding ascii -Quiet)) { throw "The license dialog is missing from $f." }
 }
-if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F7, F8, F9 and F12 crash the game). Do not release it.' }
+if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard). Do not release it.' }
 
 if ($Package) {
     $ver = (Select-String src\w3crashfix.c -Pattern '#define W3CF_VERSION "(.+)"').Matches[0].Groups[1].Value
