@@ -23,7 +23,7 @@
 #include <wchar.h>
 #include "w3cf_license.h"   // the license text and its id, shared with the mod
 
-#define W3CF_VERSION   L"3.2.0-5.0.17"
+#define W3CF_VERSION   L"3.3.0-5.0.17"
 #define GAME_NAME      L"The Witcher 3: Wild Hunt Remastered"
 // Game patch 5.02 has file version 5.0.17.x. Since 3.0.0 W3CrashFix holds no fix of its own (that patch has it), so
 // the installer only says so when the game is older.

@@ -129,7 +129,10 @@ foreach ($gone in 'FIX DISABLED', 'ACTIVE', 'diag:', 'detour') { if ($log.Contai
 if ($log.Contains('license: asking')) { throw 'test_diag: the license dialog was shown although the license was accepted in W3CrashFix.ini' }
 # 3.2.0, the game bug guard: the stand-in game is named witcher3.exe but has none of the game's code, so the guard must
 # refuse to patch (its byte check) and say so, and the setting must be written, visible and on by default.
-if ($log -notmatch "game bug guard: not installed - the game's code is not that of 5\.0\.17") { throw 'test_diag: the game bug guard did not refuse a game whose code is not that of 5.0.17' }
+# 3.3.0: the code search must pass its self-test (the functions put at other places in made-up code), then
+# search the stand-in game and not find the functions.
+if ($log -notmatch 'game bug guard: search self-test passed') { throw 'test_diag: the game bug guard search self-test did not pass' }
+if ($log -notmatch "game bug guard: not installed - the game's two functions were not found by the code search \(function A 0 times, B 0 times") { throw 'test_diag: the game bug guard did not search the stand-in game, or found something in it' }
 if ($log -match 'game bug guard: on') { throw 'test_diag: the game bug guard patched a game whose code is not that of 5.0.17' }
 if ((IniVal "$t\W3CrashFix.ini" 'GameBugGuard') -ne '1') { throw 'test_diag: GameBugGuard=1 was not written to W3CrashFix.ini' }
 if ($code -eq 0) {
@@ -255,9 +258,11 @@ if ($code -eq 0) {
     if (-not $cl.Contains("Report id: $rid")) { throw 'test_diag: the crash summary does not show the report id from W3CrashFix.ini' }
     # 2.1.0: every setting has its explanation, exactly once (also after several game starts), right above its line.
     $iniAll = Get-Content "$t\W3CrashFix.ini" -Raw
-    foreach ($s in @(@('GpuCrashDetails', 'Takes effect at the next game start\.'), @('CrashDump', 'Takes effect at the next game start\.'), @('OpenReportPage', 'The crash log is saved either way\.'))) {
+    foreach ($s in @(@('GpuCrashDetails', 'Takes effect at the next game start\.'), @('CrashDump', 'Takes effect at the next game start\.'), @('OpenReportPage', 'The crash log is saved either way\.'), @('GameBugGuard', 'Takes effect at the next game start\.'), @('DefaultsSet', 'applied, so it never undoes your own choices\. Leave it as it is\.'))) {
         if (([regex]::Matches($iniAll, "; $($s[0]): ")).Count -ne 1 -or $iniAll -notmatch "$($s[1])\r?\n$($s[0])=") { throw "test_diag: W3CrashFix.ini lacks the explanation above $($s[0])= (or has it twice)" }
     }
+    # UnknownCrashPending is only written after an unknown crash, so this check runs only when the line exists.
+    if ($iniAll -match '(?m)^UnknownCrashPending=' -and (([regex]::Matches($iniAll, '; UnknownCrashPending: ')).Count -ne 1 -or $iniAll -notmatch "The mod sets it back to 0\. Leave it as it is\.\r?\nUnknownCrashPending=")) { throw "test_diag: W3CrashFix.ini lacks the explanation above UnknownCrashPending= (or has it twice)" }
     # No line of the settings file is longer than 80 characters (it must read well in Notepad without word wrap).
     $long = @(($iniAll -split "`r?`n") | Where-Object { $_.Length -gt 80 })
     if ($long.Count) { throw "test_diag: W3CrashFix.ini has line(s) longer than 80 characters: $($long[0])" }
@@ -531,6 +536,8 @@ if ($WindowTest) {
     New-Item -ItemType Directory -Force $wt | Out-Null
     Copy-Item "$t\witcher3.exe", build\W3CrashFix.asi $wt
     Set-Content "$wt\W3CrashFix.ini" "[W3CrashFix]`r`nLicenseAccepted=$licId`r`nOpenReportPage=1" -Encoding ascii   # accepted: no license dialog in this test
+    # Onno, 3 Dec 2026: "if you test something in chrome while chrome wasn't running, close chrome when ur done".
+    $browsersBefore = @(Get-Process $browsers -ErrorAction SilentlyContinue | ForEach-Object ProcessName | Sort-Object -Unique)
     $proc = Start-Process "$PWD\$wt\witcher3.exe" -ArgumentList "`"$PWD\$wt\W3CrashFix.asi`"", 'crashwin' -PassThru -WindowStyle Hidden
     $ended = $proc.WaitForExit(30000)
     if ($ended -and $proc.ExitCode -eq 9) { throw 'window test: the frozen stand-in window was not visible, so the test proves nothing' }
@@ -557,6 +564,15 @@ if ($WindowTest) {
     $ws = New-Object -ComObject WScript.Shell
     $b = Get-ReportTabWindows | Select-Object -First 1
     if ($b -and $ws.AppActivate($b.Id)) { Start-Sleep -Milliseconds 300; $ws.SendKeys('^w'); $closed += "the report page tab ($($b.ProcessName))" }
+    # A browser that was not running before the test was started by it: close it the normal way (its windows get
+    # the close message, as when you click X), so nothing of the test stays open.
+    Start-Sleep -Milliseconds 800
+    foreach ($name in @(Get-Process $browsers -ErrorAction SilentlyContinue | ForEach-Object ProcessName | Sort-Object -Unique)) {
+        if ($browsersBefore -contains $name) { continue }
+        $n = 0
+        foreach ($bp in @(Get-Process $name -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })) { if ($bp.CloseMainWindow()) { $n++ } }
+        $closed += "$name (it was not running before the test; $n window(s) asked to close)"
+    }
     if ($closed) { 'Closed after the window test: ' + ($closed -join ', ') }
 }
 

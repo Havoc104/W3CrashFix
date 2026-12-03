@@ -7,7 +7,7 @@
 // What remains: when the game crashes, whatever the cause, the mod saves a crash report on the player's PC and shows
 // a page that explains it. It also logs descriptor heap statistics to W3CrashFix.activity.log next to the module.
 // Built as dinput8.dll (standalone proxy) or W3CrashFix.asi (for Ultimate ASI Loader). The mod changes no file of the
-// game; in memory it changes game code in one place only, the game bug guard (3.2.0; see there).
+// game; in memory it changes game code only for the game bug guard (3.2.0; since 3.3.0 also where its code search finds the two functions in another game version; see there).
 
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -455,7 +455,7 @@ static void game_version(void) {
     }
 }
 
-// ---------------------------------------------------------------- game bug guard (3.2.0; Onno, 3 Dec 2026)
+// ---------------------------------------------------------------- game bug guard (3.2.0, code search 3.3.0; Onno, 3 Dec 2026)
 // Found in Onno's crash dump of 3 Dec 2026 (witcher3.exe+0x1F1D509, 4 mods) and matching Arden's crash log
 // (+0x1EFB491, 35 mods): the same call chain, right after loading. Two functions of the game take a slot number that
 // counts from 1, with -1 meaning "no slot", and they check only for -1. Handed slot 0, (slot - 1) wraps to 0xFFFFFFFF
@@ -466,8 +466,15 @@ static void game_version(void) {
 //   B  witcher3.exe+0x1EFB470  cmp edx,-1 / je ret    (faults at +0x1EFB491)
 // The first instructions of each function become a jump to a small stub near the game (within 2 GB, so a 5-byte
 // jump reaches it), which checks -1 as before, then 0 (counted, with the caller's address, then return), and else
-// jumps back into the function. Patched only if the code bytes are exactly those of game 5.0.17 (patch 5.02), at
-// mod start, before the game loads anything. GameBugGuard=0 in W3CrashFix.ini leaves the game untouched.
+// jumps back into the function. Patched at mod start, before the game loads anything, and only where the code was
+// found and checked (see "finding the two functions" below). GameBugGuard=0 in W3CrashFix.ini leaves the game untouched.
+// Finding the two functions (Onno, 3 Dec 2026: "do you also have a way to shift the code so it works in untested
+// builds?"): the same bug sat at +0x1EECF10 in game 5.0.16, so a game update moves it. The mod first looks at the
+// tested 5.0.17 addresses; if the code is not there, it searches the game's executable sections for the same code,
+// skipping the bytes a rebuild changes (jump distances, call targets, the table's layout numbers). It patches only if
+// each function is found exactly once, A's call leads to the function that faults, and each function's "no slot"
+// jump leads to a plain ret (what the stubs assume). Otherwise it stays off and says why. The search is tested on
+// every start on a made-up piece of code with the functions at other places ("search self-test" in the log).
 // To tell whether it works (Onno: "just like with the heap leak, we need to be able to tell if this fix works"):
 // the log says at start whether it is on, and every skipped read gets a line within 2 seconds ("game bug guard:
 // skipped ..."), with the count and the caller, also among the "Before the crash" events. Test builds: F10 / F11.
@@ -490,11 +497,92 @@ static const unsigned char sg_codeB[] = {            // +0x1EFB470 .. +0x1EFB49D
     0x45,0x8b,0xd0,0x45,0x8b,0xd9,0x83,0xfa,0xff,0x74,0x48,0x41,0x83,0xfa,0xff,0x74,
     0x42,0xff,0xca,0x48,0x81,0xc2,0x45,0x13,0x00,0x00,0x48,0x69,0xd2,0xc0,0x01,0x00,
     0x00,0x8b,0x84,0x0a,0x00,0x01,0x00,0x00,0x44,0x3b,0xd0,0x73,0x26 };
+// The bytes a rebuild of the game may change, skipped when comparing (offsets into the arrays above)
+static const unsigned char sg_wildA[]  = { 6,7,8,9, 26,27,28,29, 65,66,67,68, 72,73,74,75, 79,80,81,82, 90,91,92,93 };
+                                                     // je rel32, je rel32, add rcx,0x1345, imul 0x1C0, lea disp, call rel32
+static const unsigned char sg_wildAf[] = { 2, 13,14,15,16 };                     // [rcx+0x5C], [rdx+rax*4+0xB8]
+static const unsigned char sg_wildB[]  = { 10, 16, 21,22,23,24, 28,29,30,31, 35,36,37,38, 44 };
+                                                     // je, je, add rdx,0x1345, imul 0x1C0, [rdx+rcx+0x100], jae
+#define SG_A_FAULT_OFS 9                             // the faulting read in A's callee, from the callee's start
+#define SG_B_FAULT_OFS 0x21                          // the faulting read in B, from B's start
 typedef struct { volatile LONG cntA, cntB; void *volatile lastA, *volatile lastB; } SgData;
 static SgData *g_sg;                                 // the stubs' counters (written by the stubs themselves)
-static int g_sgKnown;                                // this witcher3.exe has the two functions: the crash addresses mean this bug
+static int g_sgKnown;                                // the two functions were found: their crash addresses mean this bug
 static int g_sgOn;                                   // the guard is installed
+static int g_sgSearched;                             // found by the code search, not at the tested 5.0.17 addresses
+static unsigned g_sgA, g_sgAF, g_sgB, g_sgBF;        // where A, A's crash spot, B and B's crash spot are (offsets in witcher3.exe)
 static const char *g_sgState = "not checked";        // for the crash log
+static int sg_match(const unsigned char *p, const unsigned char *pat, size_t n, const unsigned char *wild, size_t nw) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == pat[i]) continue;
+        size_t k = 0; while (k < nw && wild[k] != i) k++;
+        if (k == nw) return 0;
+    }
+    return 1;
+}
+static const unsigned char *sg_rel_target(const unsigned char *rel32, const unsigned char *next) {
+    int v; memcpy(&v, rel32, 4); return next + v;
+}
+// A at p, within [lo, hi): its code, its "no slot" jump to a ret, and its call to the function that faults.
+// Returns the address of the faulting read, or NULL.
+static const unsigned char *sg_check_a(const unsigned char *p, const unsigned char *lo, const unsigned char *hi) {
+    if (p < lo || p + sizeof sg_codeA > hi || !sg_match(p, sg_codeA, sizeof sg_codeA, sg_wildA, sizeof sg_wildA)) return NULL;
+    const unsigned char *r = sg_rel_target(p + 6, p + 10);
+    if (r < lo || r >= hi || !readable(r, 1) || *r != 0xC3) return NULL;
+    const unsigned char *c = sg_rel_target(p + 90, p + 94);
+    if (c < lo || c + sizeof sg_codeAf > hi || !readable(c, sizeof sg_codeAf) || !sg_match(c, sg_codeAf, sizeof sg_codeAf, sg_wildAf, sizeof sg_wildAf)) return NULL;
+    return c + SG_A_FAULT_OFS;
+}
+static int sg_check_b(const unsigned char *p, const unsigned char *lo, const unsigned char *hi) {
+    if (p < lo || p + sizeof sg_codeB > hi || !sg_match(p, sg_codeB, sizeof sg_codeB, sg_wildB, sizeof sg_wildB)) return 0;
+    const unsigned char *r = p + 11 + (signed char)p[10];
+    return r >= lo && r < hi && readable(r, 1) && *r == 0xC3;
+}
+// Searches [lo, hi) (scan only [slo, shi), checks may look anywhere in [lo, hi)); counts the matches, keeps the first.
+static void sg_search(const unsigned char *lo, const unsigned char *hi, const unsigned char *slo, const unsigned char *shi,
+                      int *nA, const unsigned char **a, const unsigned char **af, int *nB, const unsigned char **b) {
+    for (const unsigned char *p = slo; p + 4 <= shi; p++) {
+        if (p[0] == 0x41 && p[1] == 0x83 && p[2] == 0xF8 && p[3] == 0xFF) {
+            const unsigned char *f = sg_check_a(p, lo, hi);
+            if (f && (*nA)++ == 0) { *a = p; *af = f; }
+        } else if (p[0] == 0x45 && p[1] == 0x8B && p[2] == 0xD0 && p[3] == 0x45) {
+            if (sg_check_b(p, lo, hi) && (*nB)++ == 0) *b = p;
+        }
+    }
+}
+// The search self-test: a made-up piece of code with A, A's callee and B at other places than in the game, other
+// jump distances and other layout numbers. Case 1 must find them where they were put; case 2 (A twice) and case 3
+// (A's "no slot" jump not leading to a ret) must find no usable A. Logged on every start; build.ps1 checks the line.
+static int sg_selftest(void) {
+    static unsigned char t[4096];
+    const unsigned char *lo = t, *hi = t + sizeof t, *a = NULL, *af = NULL, *b = NULL;
+    int nA, nB, v, pass = 1;
+    memset(t, 0xCC, sizeof t);
+    t[0x080] = 0xC3;                                                         // A's "no slot" target
+    memcpy(t + 0x100, sg_codeA, sizeof sg_codeA);
+    v = 0x080 - (0x100 + 10); memcpy(t + 0x100 + 6, &v, 4);
+    v = 0x7FF - (0x100 + 30); memcpy(t + 0x100 + 26, &v, 4);
+    v = 0x1400; memcpy(t + 0x100 + 65, &v, 4);                               // other layout numbers
+    v = 0x1D0;  memcpy(t + 0x100 + 72, &v, 4);
+    v = 0x5000; memcpy(t + 0x100 + 79, &v, 4);
+    v = 0x600 - (0x100 + 94); memcpy(t + 0x100 + 90, &v, 4);                 // call A's callee at 0x600
+    memcpy(t + 0x600, sg_codeAf, sizeof sg_codeAf); t[0x602] = 0x64;
+    memcpy(t + 0x900, sg_codeB, sizeof sg_codeB); t[0x900 + 10] = 0x30; t[0x900 + 11 + 0x30] = 0xC3;
+    t[0x900 + 21] = 0x00; t[0x900 + 22] = 0x14;                              // B: other layout number
+    nA = nB = 0; sg_search(lo, hi, lo, hi, &nA, &a, &af, &nB, &b);
+    if (!(nA == 1 && nB == 1 && a == t + 0x100 && af == t + 0x600 + SG_A_FAULT_OFS && b == t + 0x900)) pass = 0;
+    memcpy(t + 0xB00, t + 0x100, sizeof sg_codeA);                           // case 2: A twice
+    v = 0x080 - (0xB00 + 10); memcpy(t + 0xB00 + 6, &v, 4);
+    v = 0x600 - (0xB00 + 94); memcpy(t + 0xB00 + 90, &v, 4);
+    nA = nB = 0; sg_search(lo, hi, lo, hi, &nA, &a, &af, &nB, &b);
+    if (nA != 2) pass = 0;
+    memset(t + 0xB00, 0xCC, sizeof sg_codeA); t[0x080] = 0x90;               // case 3: "no slot" does not return
+    nA = nB = 0; sg_search(lo, hi, lo, hi, &nA, &a, &af, &nB, &b);
+    if (nA != 0 || nB != 1) pass = 0;
+    logf("game bug guard: search self-test %s (3 cases: found at other places, found twice, \"no slot\" without ret)",
+         pass ? "passed" : "FAILED - the code search is not used");
+    return pass;
+}
 static int sg_rel(unsigned char *at, const unsigned char *next, const void *target) {
     long long d = (const unsigned char *)target - next;
     if (d < -0x7FFFFFFFll || d > 0x7FFFFFFFll) return 0;
@@ -529,10 +617,41 @@ static int sg_jump(unsigned char *site, size_t n, unsigned char *stub) {   // si
 }
 static void sg_install(int wanted) {
     if (!g_base) { g_sgState = "not this program"; return; }
-    g_sgKnown = readable(g_base + SG_A, sizeof sg_codeA) && !memcmp(g_base + SG_A, sg_codeA, sizeof sg_codeA)
-             && readable(g_base + SG_A_FAULT - 9, sizeof sg_codeAf) && !memcmp(g_base + SG_A_FAULT - 9, sg_codeAf, sizeof sg_codeAf)
-             && readable(g_base + SG_B, sizeof sg_codeB) && !memcmp(g_base + SG_B, sg_codeB, sizeof sg_codeB);
-    if (!g_sgKnown) { g_sgState = "off (this game version's code differs from 5.0.17)"; logf("game bug guard: not installed - the game's code is not that of 5.0.17 (patch 5.02)"); return; }
+    int selftest = sg_selftest();
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);
+    const unsigned char *lo = g_base, *hi = g_base + nt->OptionalHeader.SizeOfImage;
+    const unsigned char *a = NULL, *af = NULL, *b = NULL;
+    int nA = 0, nB = 0;
+    // 1. The tested addresses of game 5.0.17 (patch 5.02)
+    if (readable(g_base + SG_A, sizeof sg_codeA) && readable(g_base + SG_B, sizeof sg_codeB)
+        && (af = sg_check_a(g_base + SG_A, lo, hi)) != NULL && af == g_base + SG_A_FAULT && sg_check_b(g_base + SG_B, lo, hi)) {
+        a = g_base + SG_A; b = g_base + SG_B; nA = nB = 1;
+    } else if (selftest) {
+        // 2. Another game version: search the executable sections
+        af = NULL;
+        IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, s++) {
+            if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            const unsigned char *slo = g_base + s->VirtualAddress, *shi = slo + s->Misc.VirtualSize;
+            if (!readable(slo, shi - slo)) { logf("game bug guard: code section %d not readable, not searched", i); continue; }
+            sg_search(lo, hi, slo, shi, &nA, &a, &af, &nB, &b);
+        }
+        g_sgSearched = 1;
+    }
+    g_sgKnown = nA == 1 && nB == 1;
+    if (!g_sgKnown) {
+        g_sgState = "off (the game's two functions were not found)";
+        if (selftest)
+            logf("game bug guard: not installed - the game's two functions were not found by the code search (function A %d times, B %d times; it needs each exactly once): this game version's code differs, maybe the bug is fixed in it", nA, nB);
+        else
+            logf("game bug guard: not installed - the game's code is not that of 5.0.17 (patch 5.02), and the code search is not used (its self-test failed)");
+        return;
+    }
+    g_sgA = (unsigned)(a - g_base); g_sgAF = (unsigned)(af - g_base);
+    g_sgB = (unsigned)(b - g_base); g_sgBF = g_sgB + SG_B_FAULT_OFS;
+    if (g_sgSearched)
+        logf("game bug guard: the game's two functions are not at their 5.0.17 addresses; the code search found them at witcher3.exe+0x%X and +0x%X (crash spots +0x%X and +0x%X) - a game version the guard was not tested on",
+             g_sgA, g_sgB, g_sgAF, g_sgBF);
     if (!wanted) { g_sgState = "off (GameBugGuard=0)"; logf("game bug guard: off (GameBugGuard=0 in W3CrashFix.ini) - the game's code is not touched"); return; }
     unsigned char *m = sg_alloc_near();
     if (!m) { g_sgState = "off (no memory near the game)"; logf("game bug guard: not installed - no memory within 2 GB of the game"); return; }
@@ -564,7 +683,7 @@ static void sg_install(int wanted) {
         0xFF,0x25,0,0,0,0 };            // 35 jmp [rip+0] -> witcher3.exe+SG_B_CONT (the 8 bytes at 41)
     memcpy(sa, stubA, sizeof stubA);
     memcpy(sb, stubB, sizeof stubB);
-    void *ca = g_base + SG_A_CONT, *cb = g_base + SG_B_CONT;
+    void *ca = g_base + g_sgA + 10, *cb = g_base + g_sgB + 11;   // after the replaced instructions (5.0.17: SG_A_CONT, SG_B_CONT)
     memcpy(sa + 37, &ca, 8); memcpy(sb + 41, &cb, 8);
     int ok = sg_rel(sa + 18, sa + 22, (void *)&d->lastA) && sg_rel(sa + 25, sa + 29, (void *)&d->cntA)
           && sg_rel(sb + 22, sb + 26, (void *)&d->lastB) && sg_rel(sb + 29, sb + 33, (void *)&d->cntB);
@@ -572,13 +691,13 @@ static void sg_install(int wanted) {
     ok = ok && VirtualProtect(m, 0x1000, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), m, 0x1000);
     g_sg = d;
-    if (ok) ok = sg_jump(g_base + SG_A, 10, sa);
-    if (ok) ok = sg_jump(g_base + SG_B, 11, sb);      // if A was patched and B not, A still works on its own
+    if (ok) ok = sg_jump(g_base + g_sgA, 10, sa);
+    if (ok) ok = sg_jump(g_base + g_sgB, 11, sb);      // if A was patched and B not, A still works on its own
     g_sgOn = ok;
-    g_sgState = ok ? "on" : "off (patching failed)";
+    g_sgState = ok ? (g_sgSearched ? "on (found by the code search, untested game version)" : "on") : "off (patching failed)";
     logf(ok ? "game bug guard: on - slot 0 in the game's functions at witcher3.exe+0x%X and +0x%X is skipped like \"no slot\" (stubs at %p); each skip is logged"
             : "game bug guard: could not be installed (functions at witcher3.exe+0x%X and +0x%X, memory at %p, error %lu)",
-         SG_A, SG_B, (void *)m, GetLastError());
+         g_sgA, g_sgB, (void *)m, GetLastError());
 }
 static void sg_caller(void *a, char *out, size_t n) {
     HMODULE h = NULL; wchar_t w[MAX_PATH]; char name[64] = "?";
@@ -599,14 +718,14 @@ static void sg_watch(void) {
     if (a != seenA) {
         sg_caller(g_sg->lastA, c, sizeof c);
         logf("game bug guard: skipped slot 0 in witcher3.exe+0x%X %ld time(s) since the last check (%ld this session), last called from %s - without the guard the game would most likely have crashed at +0x%X",
-             SG_A, a - seenA, a, c, SG_A_FAULT);
+             g_sgA, a - seenA, a, c, g_sgAF);
         event_add("game bug guard skipped a bad read (A, %ld this session)", a);
         seenA = a;
     }
     if (b != seenB) {
         sg_caller(g_sg->lastB, c, sizeof c);
         logf("game bug guard: skipped slot 0 in witcher3.exe+0x%X %ld time(s) since the last check (%ld this session), last called from %s - without the guard the game would most likely have crashed at +0x%X",
-             SG_B, b - seenB, b, c, SG_B_FAULT);
+             g_sgB, b - seenB, b, c, g_sgBF);
         event_add("game bug guard skipped a bad read (B, %ld this session)", b);
         seenB = b;
     }
@@ -619,7 +738,7 @@ static void sg_watch(void) {
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.2.0-5.0.17"
+#define W3CF_VERSION "3.3.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
@@ -799,7 +918,7 @@ static void fmt_stack(const CONTEXT *start) {
 //   GpuCrashDetails=1          1 = switch on D3D12's DRED, so a GPU crash report says which GPU work was unfinished
 //                              (since 2.0.0; on by default since 2.3.0; no measurable frame-rate
 //                              cost in Onno's test; see "GPU state")
-//   DefaultsSet=2              which defaults this file has been given (see load_settings); not a setting for users
+//   DefaultsSet=3              which defaults this file has been given (see load_settings); not a setting for users
 //   GameBugGuard=1             0 = the game bug guard is not installed (3.2.0; see "game bug guard")
 //   CrashDump=0                1 = a crash also writes W3CrashFix.crash.dmp, a Windows minidump (since 2.0.0; off by
 //                              default because it can hold bits of the game's memory; see "crash dump")
@@ -1134,6 +1253,13 @@ static void ini_note_settings(void) {
           "; OpenReportPage: 1 = after a crash the report page and a small folder\r\n"
           "; window open (default). 0 = nothing opens.\r\n"
           "; The crash log is saved either way.\r\n" },
+        { "DefaultsSet",
+          "; DefaultsSet: the mod notes here which default settings it has already\r\n"
+          "; applied, so it never undoes your own choices. Leave it as it is.\r\n" },
+        { "UnknownCrashPending",
+          "; UnknownCrashPending: 1 = the last crash was one the mod does not know yet,\r\n"
+          "; and the next game start asks whether to switch on crash dumps.\r\n"
+          "; The mod sets it back to 0. Leave it as it is.\r\n" },
     };
     static char buf[16384], out[16384 + 2048];
     HANDLE f = CreateFileW(g_ini, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -1599,7 +1725,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     // Known crash 0: the graphics card dropped out. Known crash 1 (3.2.0): the game bug of the game bug guard,
     // recognised by its two crash addresses, only on the game version whose code was checked at start (g_sgKnown).
     int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0
-           : (g_sgKnown && code == EXCEPTION_ACCESS_VIOLATION && (rva == SG_A_FAULT || rva == SG_B_FAULT)) ? 1 : -1;
+           : (g_sgKnown && code == EXCEPTION_ACCESS_VIOLATION && (rva == g_sgAF || rva == g_sgBF)) ? 1 : -1;
     // The verdict. Since 3.0.0 W3CrashFix has no fix of its own any more (game patch 5.02 has it), so the verdict no
     // longer says whether this is "the crash W3CrashFix fixes". It says three things:
     //  - whether W3CrashFix's own code took part (since 2.0.0; Onno, 20 Nov 2026: "it should be made clearer that
@@ -2085,16 +2211,17 @@ static DWORD WINAPI crash_keys(LPVOID unused) {
         // called with slot 0 on a zeroed buffer, through its real entry, so the test goes the way the bug does. With
         // the guard on, the stub skips it and the log shows "game bug guard: skipped ..." within 2 s, and the game goes
         // on. With GameBugGuard=0 the game crashes at +0x1F1D509 (F10) or +0x1EFB491 (F11), and the report must show
-        // the known crash. On another game version (code not that of 5.0.17) nothing is called.
+        // the known crash. Where the functions were not found nothing is called. On a game version where the code
+        // search found them, F10 / F11 call them there (the fake buffer fits 5.0.17's layout; another layout may crash).
         if (((GetAsyncKeyState(VK_F10) & 0x8000) || (GetAsyncKeyState(VK_F11) & 0x8000)) && InterlockedCompareExchange(&g_testCrash, 10, 0) == 0) {
             int fa = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-            if (!g_sgKnown) { logf("TEST: Ctrl+Alt+Shift+%s - this game's code is not that of 5.0.17; nothing done", fa ? "F10" : "F11"); g_testCrash = 0; continue; }
+            if (!g_sgKnown) { logf("TEST: Ctrl+Alt+Shift+%s - the guard's two game functions were not found in this game version; nothing done", fa ? "F10" : "F11"); g_testCrash = 0; continue; }
             static unsigned char fake[0x21B400];             // A reads object+0x21B35C before the bad read
             logf("TEST: Ctrl+Alt+Shift+%s - calling the game's function at witcher3.exe+0x%X with slot 0 (guard %s: %s)",
-                 fa ? "F10" : "F11", fa ? SG_A : SG_B, g_sgState,
+                 fa ? "F10" : "F11", fa ? g_sgA : g_sgB, g_sgState,
                  g_sgOn ? "it should be skipped and logged" : "the game should crash now, a known crash");
-            if (fa) ((void (*)(void *, int, int, void *))(void *)(g_base + SG_A))(fake, 0, 0, fake);
-            else    ((void (*)(void *, int, int, int, int, void *))(void *)(g_base + SG_B))(fake, 0, 0, 0, 0, fake);
+            if (fa) ((void (*)(void *, int, int, void *))(void *)(g_base + g_sgA))(fake, 0, 0, fake);
+            else    ((void (*)(void *, int, int, int, int, void *))(void *)(g_base + g_sgB))(fake, 0, 0, 0, 0, fake);
             logf("TEST: the call returned, the game did not crash");
             Sleep(1000);                                     // one key press, one call
             g_testCrash = 0;

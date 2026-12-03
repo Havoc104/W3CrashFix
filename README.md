@@ -34,11 +34,13 @@ Things that may help:
 
 A crash dump of the author's own game and a crash log a player sent showed the same crash on two different PCs that share no mods: right after loading, the game crashed at `witcher3.exe+0x1F1D509` or `+0x1EFB491`, by the same route. The dump showed why. Two of the game's functions count their slots from 1 and take -1 as "no slot", but sometimes they are handed slot 0, and then they read far outside their table. That is a bug in the game itself, not in a mod.
 
+**A funny story: W3CrashFix had this guard before.** On game version 5.0.16 this same bug crashed the author's game in the first days, at `+0x1eecf31`, and W3CrashFix 1.0.0 got a second fix for it: a guard against invalid handle IDs after fast travel. In all play sessions after that, the guard never had to step in, and a test without it, with lots of fast travel, didn't crash. So 1.1.0 removed it, with the note that there was no sign those crashes came from a bug in the game. Then patch 5.02 moved the game's code, and the same bug showed up again: the same table, the same slot 0, the same wrong address. The second fix was useful after all; the bug is just rare. 3.2.0 brings it back, for the new code.
+
 W3CrashFix 3.2.0 has a **game bug guard** for it: it makes those two functions treat slot 0 the way the game already treats "no slot", so the game skips that read instead of crashing.
 
 - **You can see when it acts.** At every game start the activity log says whether the guard is on. Each time it skips such a read, the log gets a line starting with `game bug guard: skipped`, and the crash report lists it among the events before a crash.
-- **It was tested with test keys** that hand slot 0 to these two functions: with the guard on the game went on, with it off the game crashed at those addresses. **The bug is rare and hard to bring about**: it has been seen twice so far, and loading many saves in a row on purpose did not trigger it. A log without such a line is the normal case. In normal play the log shows whether it acts: if you find a `game bug guard: skipped` line in yours, please send the log (see [No crash? Your log is welcome too](#if-the-game-crashes)).
-- **Only for game version 5.0.17 (patch 5.02).** At every start the mod checks that the game's code there is exactly the code of 5.0.17. On any other build the guard stays off, and the log says so.
+- **It was tested with test keys** that hand slot 0 to these two functions: with the guard on the game went on, with it off the game crashed at those addresses. **The bug is rare and hard to bring about**: it has been seen four times so far, by three players: twice on game version 5.0.16 (where the same functions sat at other addresses) and twice on 5.0.17, and loading many saves in a row on purpose did not trigger it. A log without such a line is the normal case. In normal play the log shows whether it acts: if you find a `game bug guard: skipped` line in yours, please send the log (see [No crash? Your log is welcome too](#if-the-game-crashes)).
+- **Tested on game version 5.0.17 (patch 5.02); since 3.3.0 it also looks for the bug in other game versions.** At every start the mod first checks the game's code at the 5.0.17 addresses. If it is not there, for example after a game update moves the code, the mod searches the game's code for the same two functions. It switches the guard on only if it finds each function exactly once and the code around them is what the guard expects; the log then says that this game version was not tested. Otherwise the guard stays off, and the log says so. If CD PROJEKT RED fixes the bug, the search will most likely not find the functions any more, and the guard simply stays off.
 - **You can switch it off** with `GameBugGuard=0` in `W3CrashFix.ini` (see [Settings](#settings)). Then the game's code is not touched at all.
 - **Without the guard**, this crash is recognised as a known crash, and the report page says it is a bug in the game.
 
@@ -56,9 +58,9 @@ W3CrashFix reports crashes. Apart from the one game bug above, it does not fix t
 
 - The Witcher 3: Wild Hunt Remastered, **game version 5.02 or newer** (`witcher3.exe` in `bin\x64_dx12`). It runs on older versions too, but see above.
 - **DX12 mode only.** The DX11 executable (`bin\x64`) is not covered.
-- **Any store version.** The crash reporter works on every store version. The game bug guard is only switched on when the game's code is exactly that of 5.0.17; the log says whether it is. It was made and tested on the Steam version.
+- **Any store version.** The crash reporter works on every store version. The game bug guard is switched on where it finds the game's two functions (see [above](#since-320-a-guard-against-a-game-bug-right-after-loading)); the log says whether it is. It was made and tested on the Steam version.
 
-**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.2.0-5.0.17` is mod version 3.2.0, tested with game version 5.0.17 (5.02 Steam).
+**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.3.0-5.0.17` is mod version 3.3.0, tested with game version 5.0.17 (5.02 Steam).
 
 ### Tested with
 
@@ -120,7 +122,7 @@ The installer shows your game version, and says so when it is older than patch 5
 Start the game and accept the license if the window appears (see below). Then open the mod's activity log, `<game folder>\bin\x64_dx12\W3CrashFix.activity.log`. It should contain:
 
 ```
-==== W3CrashFix 3.2.0-5.0.17 (...) loaded, pid ... ====
+==== W3CrashFix 3.3.0-5.0.17 (...) loaded, pid ... ====
 game: exe timestamp ... (patch 5.02 or newer)
 game bug guard: on - ...
 hooks installed: yes (...)
@@ -211,7 +213,7 @@ The mod is loaded into the game as `dinput8.dll` or as an ASI plugin. It registe
 
 The two game functions are at `witcher3.exe+0x1EFB0A0` and `+0x1EFB470`. Each takes a slot number that counts from 1, checks only for -1 ("no slot"), and then computes the entry address as table + (slot - 1) × 0x1C0. With slot 0, slot - 1 wraps around in 32 bits to 0xFFFFFFFF, and the address lands 0x1C00021B700 bytes past the table: that exact value was in the registers of both crashes.
 
-At the game's start, before it loads anything, the mod first compares the code of both functions, and of the read that crashes, with the code of 5.0.17. Only if they match does it replace the first instruction of each function with a jump to a few instructions of its own, in memory near the game. Those instructions do the game's own -1 check, then check for 0: slot 0 gets the same plain return as "no slot", and is counted, with the address of the caller. Any other slot goes back into the game's function as before. Every 2 seconds the mod looks at the counts and writes a log line for each new skip.
+At the game's start, before it loads anything, the mod first compares the code of both functions, and of the read that crashes, with the code of 5.0.17. If that code is not at the 5.0.17 addresses, it searches the game's executable code for it (since 3.3.0). The search skips the bytes a rebuild of the game changes: jump distances, the address of the function A calls, and the numbers that describe the table (its start, its entry size). It accepts a result only if each function is found exactly once, A's call leads to the function with the read that crashes, and each function's "no slot" jump leads to a plain return, which is what the guard's own instructions rely on. The search was tried on the 5.0.17 game file, where it finds exactly the two tested functions, and on the game build that comes with REDkit, where it finds nothing and the guard would stay off. At every start the log also shows a self-test of the search, on a made-up piece of code with the functions at other places. Only if all of this matches does it replace the first instruction of each function with a jump to a few instructions of its own, in memory near the game. Those instructions do the game's own -1 check, then check for 0: slot 0 gets the same plain return as "no slot", and is counted, with the address of the caller. Any other slot goes back into the game's function as before. Every 2 seconds the mod looks at the counts and writes a log line for each new skip.
 
 
 ### History: the descriptor page leak (fixed by the game in patch 5.02)
@@ -230,6 +232,17 @@ The bug was in the case where the GPU keeps up with the CPU. A page's last fence
 ## Changelog
 
 The name after a line says whose idea it was: Havoc's, Claude's, Qwen's, or something a player's log showed.
+
+### 3.3.0-5.0.17
+
+**Sorry for 3.2.0: we rushed its release.** Its texts said the game bug had been seen twice, while our own earlier reports show it four times, by three players. They missed that W3CrashFix 1.0.0 had already guarded against the same bug. And its guard only works on one game version. 3.3.0 corrects the texts, and its guard also looks for the bug in other game versions.
+
+- Game bug guard: when the game's two functions are not at their 5.0.17 addresses, for example after a game update, the mod now searches the game's code for them, skipping the bytes a rebuild changes. The guard is switched on only if each function is found exactly once and the code around them is what it expects; the log names the addresses it found and says that this game version was not tested. The crash report recognises the known crash at the addresses found. - Havoc
+- The activity log shows a self-test of that search at every start. - Claude
+- The story of the 1.0.0 guard: the same bug, on game 5.0.16, was what W3CrashFix 1.0.0's second fix guarded against. It is told under the game bug guard, and the 1.1.0 changelog line got a correction. - Havoc
+- W3CrashFix.ini: the last two lines, DefaultsSet and UnknownCrashPending, now have an explanation too. - Havoc
+
+**Do I need to update?** On game version 5.0.17 nothing changes: the guard works as in 3.2.0. 3.3.0 matters after a game update that moves the code: 3.2.0's guard would then switch itself off, 3.3.0's looks for the functions.
 
 ### 3.2.0-5.0.17
 
@@ -420,7 +433,7 @@ Updating does help the project, though. If you ever run into a crash, the newest
 
 ### 1.1.0-5.0.16
 
-- Removed "fix 2", the guard against invalid handle IDs after fast travel. It was added after two crashes at `witcher3.exe+0x1eecf31` and `+0x1eece9d` on the author's PC. In all play sessions since then, the guard never had to block a single lookup, and a test session with heavy fast travel and without the guard didn't crash. There is no sign that those two crashes came from a bug in the game itself, so the mod no longer touches that code. - Havoc
+- Removed "fix 2", the guard against invalid handle IDs after fast travel. It was added after two crashes at `witcher3.exe+0x1eecf31` and `+0x1eece9d` on the author's PC. In all play sessions since then, the guard never had to block a single lookup, and a test session with heavy fast travel and without the guard didn't crash. There is no sign that those two crashes came from a bug in the game itself, so the mod no longer touches that code. (Corrected on 3 Dec 2026: the crash at `+0x1eecf31` did come from a bug in the game, the one the 3.2.0 game bug guard blocks; the guard just never had to step in during those sessions.) - Havoc
 - The descriptor page fix is unchanged.
 
 ### 1.0.0-5.0.16
@@ -463,7 +476,7 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 
 > I'm Havoc, just a guy trying out vibe coding for the first time: I describe what I want, and an AI writes the code. W3CrashFix is a side project that I made with Claude, and it works far better than I ever expected.
 
-The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. 3.2.0 was made with Claude Opus 5.5. Everything was tested over many hours of play before publishing.
+The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. 3.2.0 and 3.3.0 were made with Claude Opus 5.5; the two new explanations in W3CrashFix.ini in 3.3.0 were drafted by Qwen and reviewed by Claude. Everything was tested over many hours of play before publishing.
 
 **Who did what.** The bug was only found because I let Claude analyse my crash dumps, and the technical explanations in this README were drafted by Claude. Since version 1.0.0, most changes were my ideas and every decision was mine; Claude worked out the details and wrote the code. For example, I wanted the mod to open the crash log after a crash and let players send it to me; showing that in a single browser page was Claude's idea, so a crashing game opens one window instead of several.
 
@@ -475,6 +488,7 @@ The crash analysis and the code were made with Claude (by Anthropic): the origin
   - Claude reviewed and corrected all of Qwen's work, and wrote: the notice for games older than patch 5.02, the tests for the window's buttons, the final text and size of the window, and the new banner text.
   - Havoc decided what went in, tested each test build in the game, and chose the final wording on the report page.
 - **3.2.0:** Claude found the game bug in Havoc's crash dump and a player's crash log, and wrote the game bug guard, its test keys, the known crash and the texts. Havoc asked for the guard and the known crash, and tested them in the game.
+- **3.3.0:** Havoc asked for a way to keep the guard working on game versions it was not tested on, and for the story and the explanations in the ini, and tested the guard in the game. Claude wrote the code search, its self-test and the texts, and tried the search on the 5.0.17 and REDkit game files. Qwen drafted the two new explanations in W3CrashFix.ini and their build check; Claude reviewed them.
 
 ## Support
 
