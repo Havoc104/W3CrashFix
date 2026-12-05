@@ -189,14 +189,34 @@ int wmain(int argc, wchar_t **argv) {
     // exported function, so the crash address and the call stack are in tw3se.dll. That makes the "Files in the call
     // stack:" line read "tw3se.dll <version>", exactly what the add_on_hints table in w3crashfix.c matches (name and
     // exact version). The .def in this folder is the export table; build.ps1 built tw3se.dll before this run.
+    // An optional third argument names another file to load instead (3.4.0: "W3PtSlotFix.asi", the same test
+    // add-on under that name, for the known-crash-1 wording).
     if (argc > 2 && !wcscmp(argv[2], L"crashaddon")) {
-        HMODULE a = LoadLibraryW(L"tw3se.dll");
-        if (!a) { printf("crashaddon: tw3se.dll not loaded (%lu)\n", GetLastError()); return 20; }
+        const wchar_t *file = argc > 3 ? argv[3] : L"tw3se.dll";
+        HMODULE a = LoadLibraryW(file);
+        if (!a) { printf("crashaddon: %ls not loaded (%lu)\n", file, GetLastError()); return 20; }
         void (*fn)(void) = (void (*)(void))GetProcAddress(a, "Tw3seCrash");
         if (!fn) { printf("crashaddon: Tw3seCrash not found (%lu)\n", GetLastError()); return 21; }
         fn();   // the crash: the report must name tw3se.dll in the call stack
         printf("crashaddon: tw3se.dll did not crash\n");   // not reached: the crash aborts this process
         return 22;
+    }
+    // Argument "crashcpu" (known crash 2, the processor error): an access violation "executing" an address that is not
+    // the crash address, as in the players' reports. RtlRaiseException puts its caller's address (this program, the
+    // stand-in witcher3.exe) in the record as the crash address, and keeps the two parameters as given.
+    if (argc > 2 && !wcscmp(argv[2], L"crashcpu")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(200);
+        void (WINAPI *rre)(EXCEPTION_RECORD *) = (void (WINAPI *)(EXCEPTION_RECORD *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlRaiseException");
+        if (!rre) { printf("crashcpu: RtlRaiseException not found\n"); return 23; }
+        EXCEPTION_RECORD r = {0};
+        r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        r.NumberParameters = 2;
+        r.ExceptionInformation[0] = 8;                      // executing
+        r.ExceptionInformation[1] = (ULONG_PTR)0x7FF600000000ULL;   // like a player's report: not where the program is
+        rre(&r);
+        printf("crashcpu: did not crash\n");
+        return 24;
     }
     // Argument "crash": crash on purpose, so the mod's crash report (log line, crash log, report page) can be checked.
     if (argc > 2 && !wcscmp(argv[2], L"crash")) {

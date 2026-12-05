@@ -111,6 +111,11 @@ $t = 'build\test\diag'
 New-Item -ItemType Directory -Force $t | Out-Null
 Remove-Item "$t\*.log" -ErrorAction SilentlyContinue
 Run @cc -municode -o "$t\witcher3.exe" src\test_diag.c -ld3d12 -ldxguid -luser32
+# 3.4.0: zig writes a file date made from a hash of the file, so after a change to test_diag.c the stand-in
+# could count as older than patch 5.02 by chance (it did, 5 Dec 2026: 0x54C989C9). The tests assume 5.02 or newer, so
+# the date is set here to that of patch 5.02 (W3_PATCH_502_TIMESTAMP in w3crashfix.c).
+$sb = [System.IO.File]::ReadAllBytes("$PWD\$t\witcher3.exe"); $pe = [BitConverter]::ToInt32($sb, 0x3C)
+[BitConverter]::GetBytes([uint32]0x6B070671).CopyTo($sb, $pe + 8); [System.IO.File]::WriteAllBytes("$PWD\$t\witcher3.exe", $sb)
 Copy-Item build\W3CrashFix.asi $t -Force
 $licId = (Select-String src\w3cf_license.h -Pattern '#define W3CF_LICENSE_ID "(.+)"').Matches[0].Groups[1].Value
 Remove-Item "$t\W3CrashFix.ini", "$t\W3CrashFix.accepted", "$t\W3CrashFix.id", "$t\W3CrashFix.noreport" -ErrorAction SilentlyContinue
@@ -134,7 +139,16 @@ if ($log.Contains('license: asking')) { throw 'test_diag: the license dialog was
 if ($log -notmatch 'game bug guard: search self-test passed') { throw 'test_diag: the game bug guard search self-test did not pass' }
 if ($log -notmatch "game bug guard: not installed - the game's two functions were not found by the code search \(function A 0 times, B 0 times") { throw 'test_diag: the game bug guard did not search the stand-in game, or found something in it' }
 if ($log -match 'game bug guard: on') { throw 'test_diag: the game bug guard patched a game whose code is not that of 5.0.17' }
+# 3.4.0, the experimental slot limit: test builds run the real stubs on slots -1, 0, 1, 234861, 234862 and
+# 1902126784 (from a player's report), the limit on and off (see sg_stubtest in w3crashfix.c).
+if ($CrashTest -and $log -notmatch 'game bug guard: stub test passed') { throw "test_diag: the game bug guard's stub test did not pass: $([regex]::Match($log, 'game bug guard: stub test[^\r\n]*').Value)" }
 if ((IniVal "$t\W3CrashFix.ini" 'GameBugGuard') -ne '1') { throw 'test_diag: GameBugGuard=1 was not written to W3CrashFix.ini' }
+# 3.4.0: already after this FIRST start every setting line has its explanation (3.3.0 wrote GameBugGuard=1 after the
+# explanations were added, so a new W3CrashFix.ini lacked that note until the second start; Onno, 3 Dec 2026).
+$iniFirst = Get-Content "$t\W3CrashFix.ini" -Raw
+foreach ($k in 'GpuCrashDetails', 'CrashDump', 'OpenReportPage', 'GameBugGuard', 'DefaultsSet', 'ReportId', 'LicenseAccepted', 'UnknownCrashPending') {
+    if ($iniFirst -match "(?m)^$k=" -and $iniFirst -notmatch "; ${k}: ") { throw "test_diag: after the first game start, $k= has no explanation in W3CrashFix.ini" }
+}
 if ($code -eq 0) {
     if ($log -notmatch 'caller=witcher3\.exe\+0x[0-9A-F]+') { throw 'test_diag: heap caller was not named' }
     if ($log -notmatch 'driver: \d+\.\d+\.\d+\.\d+') { throw 'test_diag: the graphics driver version was not logged (2.0.0)' }
@@ -237,7 +251,8 @@ if ($code -eq 0) {
     if (([regex]::Matches($sp, '<script')).Count -ne 1) { throw 'test_diag: the send page must have exactly one script' }
     if (-not (Get-Content "$t\W3CrashFix.activity.log" -Raw).Contains('send page: W3CrashFix-send-log.html written')) { throw 'test_diag: the activity log lacks the send page line' }
     # The report id: 16 hex digits, the same in the summary and in W3CrashFix.ini.
-    # Test builds (-CrashTest) always use the fixed id 1337testlulz and write it to W3CrashFix.ini, note included.
+    # Test builds (-CrashTest) on a fresh ini use the fixed id 1337testlulz and write it to W3CrashFix.ini, note
+    # included (an own id in the ini is kept and gets _1337testlulz added; tested further down).
     # Nowhere in the mod's own texts may personalising the id be mentioned (only in W3CrashFix.ini).
     foreach ($txt in @($cl, (Get-Content "$t\W3CrashFix.activity.log" -Raw), $rp)) {
         if ($txt -match '(?i)personali[sz]') { throw 'test_diag: the log or the report page mentions personalising the report id' }
@@ -253,7 +268,9 @@ if ($code -eq 0) {
         $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
         if (([regex]::Matches($iniText, '; ReportId: ')).Count -ne 1 -or $iniText -notmatch '; Allowed: [^\r\n]*\r?\n; Anything else is replaced by a new random id\.\r?\nReportId=') { throw 'test_diag: W3CrashFix.ini lacks the note above the ReportId line (or has it twice)' }
         # 2.0.0: the line about several installations, exactly once, right above "; Allowed:"
-        if (([regex]::Matches($iniText, '; More than one installation of the game\?')).Count -ne 1 -or $iniText -notmatch '(?s); More than one installation.{0,220}?tell your installations apart\.\r?\n; Allowed: ') { throw 'test_diag: W3CrashFix.ini lacks the line about several installations above "; Allowed:" (or has it twice)' }
+        if (([regex]::Matches($iniText, '; More than one installation of the game\?')).Count -ne 1 -or $iniText -notmatch '(?s); More than one installation.{0,220}?tell your installations apart\.\r?\n; Crash reports stay anonymous\.') { throw 'test_diag: W3CrashFix.ini lacks the line about several installations (or has it twice, or not right above the nxs lines)' }
+        # 3.4.0: the lines about being named (nxs, git), exactly once, right above "; Allowed:", which says 60.
+        if (([regex]::Matches($iniText, '; Crash reports stay anonymous\.')).Count -ne 1 -or $iniText -notmatch '(?s); Crash reports stay anonymous\..{0,300}?Without nxs or git, no name is used\.\r?\n; Allowed: letters, digits, _ and -, 60 characters at most\.') { throw 'test_diag: W3CrashFix.ini lacks the nxs lines above "; Allowed:" (or has them twice), or "; Allowed:" does not say 60' }
     }
     if (-not $cl.Contains("Report id: $rid")) { throw 'test_diag: the crash summary does not show the report id from W3CrashFix.ini' }
     # 2.1.0: every setting has its explanation, exactly once (also after several game starts), right above its line.
@@ -305,11 +322,15 @@ if ($code -eq 0) {
     # and lists the mods. The game's own add-on folders in DLC (bob, ep1, dlc + digits) are not named.
     $mods = 'build\Mods'; $dlc = 'build\DLC'
     Remove-Item $mods, $dlc -Recurse -Force -ErrorAction SilentlyContinue
-    foreach ($m in "$mods\mod0rt_shadow_fixes", "$mods\modSomethingElse", "$dlc\dlcMyAddon", "$dlc\dlc7", "$dlc\bob") { New-Item -ItemType Directory -Force $m | Out-Null }
+    # Since 3.4.0 a folder only counts as a mod when it has a "content" folder inside (a player's report:
+    # "bin" and "W3CrashFix-docs" from our own zip, unpacked into DLC, were counted as 2 mods). Real mods get one here;
+    # DLC\bin and DLC\W3CrashFix-docs without one must not be counted, and the log must name them once.
+    foreach ($m in "$mods\mod0rt_shadow_fixes", "$mods\modSomethingElse", "$dlc\dlcMyAddon", "$dlc\dlc7", "$dlc\bob") { New-Item -ItemType Directory -Force "$m\content" | Out-Null }
+    foreach ($m in "$dlc\bin\x64_dx12", "$dlc\W3CrashFix-docs") { New-Item -ItemType Directory -Force $m | Out-Null }
     # A long mod list (since 1.6.2): the crash summary must name every one of them, however long the list is
     # (a 1.6.1 report was cut off at 600 characters). 150 long names make about 9 KB.
     $many = 1..150 | ForEach-Object { 'modListTest{0:D3}_AVeryLongModFolderNameLikeRealOnes' -f $_ }
-    foreach ($m in $many) { New-Item -ItemType Directory -Force "$mods\$m" | Out-Null }
+    foreach ($m in $many) { New-Item -ItemType Directory -Force "$mods\$m\content" | Out-Null }
     Remove-Item $clf, "$t\W3CrashFix-report.html"
     & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
     $global:LASTEXITCODE = 0
@@ -321,6 +342,8 @@ if ($code -eq 0) {
     $modLine = ($cl -split "`r?`n" | Where-Object { $_ -like 'In-game mods*' } | Select-Object -First 1)
     if ($modLine -notlike 'In-game mods (153): *') { throw "test_diag: the summary's mods line does not start with 'In-game mods (153): '" }
     if ($modLine -match 'dlc7|bob') { throw "test_diag: the game's own add-on folders were named as mods ($modLine)" }
+    if ($modLine -match '\bbin\b|W3CrashFix-docs') { throw "test_diag: folders without a content folder were counted as mods ($modLine)" }
+    if (-not (Get-Content "$t\W3CrashFix.activity.log" -Raw).Contains('mods: not counted (no "content" folder inside, so the game does not load them as mods): DLC\bin, DLC\W3CrashFix-docs')) { throw 'test_diag: the log does not name the folders that were not counted as mods' }
     foreach ($need in @('mod0rt_shadow_fixes', 'modSomethingElse', 'dlcMyAddon') + $many) {
         if (-not $modLine.Contains($need)) { throw "test_diag: the summary's mods line lacks '$need' (the list must be complete)" }
     }
@@ -328,6 +351,21 @@ if ($code -eq 0) {
     # 3.1.0, the unknown-crash box (negative case): this crash runs 153 in-game mods, so it is NOT unknown (unknown is
     # only for a clean game, no mods or add-ons). The report page must therefore have no unknown-crash box at all.
     if ((Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('This crash is new to us')) { throw 'test_diag: a modded crash (153 mods) shows the unknown-crash box (it must not - unknown is only for a clean game)' }
+    # 3.4.0, known crash 2 (the processor error): the stand-in raises an access violation "executing" an
+    # address that is not the crash address, from inside itself (witcher3.exe). With the 153 mods still in place the
+    # report must name known crash 2, must NOT blame the mods, and must not call it unknown.
+    Remove-Item $clf, "$t\W3CrashFix-report.html"
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashcpu | Out-Null; Clear-DumpOffer $t
+    $global:LASTEXITCODE = 0
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: the processor-error test (crashcpu) made no crash log' }
+    if ($cl -notmatch 'Crash: exception 0xC0000005 \(access violation, executing address 0x7FF600000000\) at witcher3\.exe\+0x') { throw 'test_diag: crashcpu: the crash line is not an execute fault inside witcher3.exe' }
+    if (-not $cl.Contains('Known crash: The processor reported an error that the game''s code at the crash address cannot cause')) { throw 'test_diag: crashcpu: the report does not show known crash 2' }
+    if (-not $cl.Contains('XMP or EXPO off')) { throw 'test_diag: crashcpu: the tips of known crash 2 are missing' }
+    if ($cl.Contains('is a likely cause')) { throw 'test_diag: crashcpu: the verdict blames other mods for the processor error' }
+    $cpuPage = Get-Content "$t\W3CrashFix-report.html" -Raw
+    if (-not $cpuPage.Contains('The processor reported an error')) { throw 'test_diag: crashcpu: the report page lacks known crash 2' }
+    if ($cpuPage.Contains('This crash is new to us')) { throw 'test_diag: crashcpu: the report page calls known crash 2 unknown' }
     Remove-Item $mods, $dlc -Recurse -Force
     # 3.1.0 add-on hint: a crash inside a stand-in tw3se.dll (built from src\test_addon.c, named tw3se.dll, with a
     # version resource) must be named in the call stack, and the verdict must carry the hint for the version that is
@@ -384,17 +422,78 @@ END
     $clB = CrashAddon '1.4.5.0'
     if ($clB -notmatch 'Files in the call stack: [^\r\n]*tw3se\.dll 1\.4\.5\.0') { throw 'test_diag: with tw3se.dll 1.4.5.0 the crash log does not list "tw3se.dll 1.4.5.0" in the call stack' }
     if ($clB -match 'The script extender tw3se\.dll 1\.4\.4\.0 is in the call stack') { throw 'test_diag: with tw3se.dll 1.4.5.0 the verdict carries the add-on hint (it must not - only the exact version in the table)' }
+    # 3.4.0, known crash 1 with W3PtSlotFix.asi in the call stack (Onno, 4 Dec 2026: "it should be named. Not
+    # necessarily as a culprit"): the same test add-on under that name. The stand-in game has none of the game's code,
+    # so the test build's W3CF_TEST_KNOWN1 makes the crash count as known crash 1, with three states of the guard.
+    if ($CrashTest) {
+        Copy-Item "$t\tw3se.dll" "$t\W3PtSlotFix.asi" -Force
+        function CrashSlot([string]$state) {
+            Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+            $env:W3CF_TEST_KNOWN1 = $state
+            try { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashaddon W3PtSlotFix.asi | Out-Null } finally { Remove-Item Env:W3CF_TEST_KNOWN1 }
+            $global:LASTEXITCODE = 0
+            $f = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
+            if (-not (Test-Path $f)) { throw "test_diag: W3PtSlotFix ($state): no crash log" }
+            return (Get-Content $f -Raw)
+        }
+        foreach ($state in 'guardoff', 'changed', 'first') {
+            $c = CrashSlot $state
+            if (-not $c.Contains('Also in the call stack: W3PtSlotFix.asi')) { throw "test_diag: W3PtSlotFix ($state): the file is not named" }
+            if (-not $c.Contains('It is named here, not blamed: this crash is a known bug in the game itself.')) { throw "test_diag: W3PtSlotFix ($state): the file is not named neutrally" }
+            if ($c.Contains('most likely caused by another mod')) { throw "test_diag: W3PtSlotFix ($state): the verdict blames the add-on for a game bug" }
+            if (-not $c.Contains('W3PtSlotFix.asi seems to be meant to prevent this same game bug, but it did not prevent this crash.')) { throw "test_diag: W3PtSlotFix ($state): the W3PtSlotFix sentence is missing" }
+            if (-not $c.Contains('Known crash: The game read far outside one of its own tables')) { throw "test_diag: W3PtSlotFix ($state): known crash 1 is missing" }
+            $off = $c.Contains('turning it on (GameBugGuard=1) is the next thing to try, best without W3PtSlotFix.asi')
+            $both = $c.Contains('Try with only one of the two: W3CrashFix''s guard (GameBugGuard=1) or W3PtSlotFix.asi.')
+            if ($state -eq 'guardoff' -and (-not $off -or $both)) { throw 'test_diag: W3PtSlotFix (guard off): the advice is not "turn the guard on"' }
+            if ($state -ne 'guardoff' -and (-not $both -or $off)) { throw "test_diag: W3PtSlotFix ($state): the advice is not ""only one of the two""" }
+            # 3.4.0: known crash 1's second tip follows the guard's state (it said "Keep GameBugGuard=1 ... skip this read" always).
+            $tipOff = $c.Contains('Turn the guard on with GameBugGuard=1 in W3CrashFix.ini (the default)')
+            $tipMod = $c.Contains('Another mod or add-on changed the same game function as W3CrashFix''s game bug guard, so the guard could not do its work.')
+            if ($c.Contains('Keep GameBugGuard=1')) { throw "test_diag: W3PtSlotFix ($state): the old fixed guard tip is still shown" }
+            if ($state -eq 'guardoff' -and (-not $tipOff -or $tipMod)) { throw 'test_diag: known crash 1 (guard off): the tip is not "turn the guard on"' }
+            if ($state -ne 'guardoff' -and (-not $tipMod -or $tipOff)) { throw "test_diag: known crash 1 ($state): the tip is not ""another mod changed the same function""" }
+        }
+        'Test passed: known crash 1 with W3PtSlotFix.asi in the call stack (guard off, changed after, hooked first)'
+        # 3.4.0 (Onno, 5 Dec 2026: "i also want to use it in test builds"): a usable id of the player's own in
+        # W3CrashFix.ini stays there; the test build reports it with _1337testlulz added. An id that already holds
+        # 1337testlulz is not usable, so the test build falls back to plain 1337testlulz.
+        $iniF = "$t\W3CrashFix.ini"
+        foreach ($case in @(@('nxs_Tester_git_Tester2_0123456789ABCDEF', 'nxs_Tester_git_Tester2_0123456789ABCDEF_1337testlulz', 'nxs_Tester_git_Tester2_0123456789ABCDEF'), @('nxs_104Havoc_Havoc104_git_0123456789ABCDEF', 'nxs_104Havoc_Havoc104_git_0123456789ABCDEF_1337testlulz', 'nxs_104Havoc_Havoc104_git_0123456789ABCDEF'), @('Me_0123456789ABCDEF_1337testlulz', '1337testlulz', '1337testlulz'))) {
+            (Get-Content $iniF -Raw) -replace '(?m)^ReportId=[^\r\n]*', "ReportId=$($case[0])" | Set-Content $iniF -Encoding ascii -NoNewline
+            $c = CrashSlot 'guardoff'
+            if (-not $c.Contains("Report id: $($case[1])`r") -and -not $c.Contains("Report id: $($case[1])`n")) { throw "test_diag: with ReportId=$($case[0]) a test build does not report '$($case[1])'" }
+            if ((IniVal $iniF 'ReportId') -ne $case[2]) { throw "test_diag: with ReportId=$($case[0]) a test build left ReportId=$(IniVal $iniF 'ReportId') in W3CrashFix.ini (expected $($case[2]))" }
+        }
+        Remove-Item "$t\W3PtSlotFix.asi" -ErrorAction SilentlyContinue      # after the report id cases, which crash through it too
+        'Test passed: test builds keep the ini''s own report id and report it with _1337testlulz'
+    }
     Remove-Item "$t\tw3se.dll" -ErrorAction SilentlyContinue
     'Test passed: add-on hint (tw3se.dll 1.4.4.0 yes, 1.4.5.0 no)'
     # A personalised report id (since 1.6.2): kept as the user wrote it. One with characters that are not allowed is
     # replaced by a new random id. Release builds only: test builds always use 1337testlulz.
     if (-not $CrashTest) {
+        # 3.4.0: a note written by an earlier version (no nxs lines, "40 characters at most") gets the nxs lines
+        # above its "; Allowed:" line, once, and says 60; nothing else in it changes.
+        $ini = Get-Content "$t\W3CrashFix.ini" -Raw
+        $oldNote = [regex]::Replace($ini, '(?s); Crash reports stay anonymous\..*?Without nxs or git, no name is used\.\r\n', '').Replace('60 characters at most', '40 characters at most')
+        if ($oldNote -eq $ini -or $oldNote.Contains('Crash reports stay anonymous')) { throw 'test_diag: could not make an old-style ReportId note for the upgrade test' }
+        Set-Content "$t\W3CrashFix.ini" $oldNote -Encoding ascii -NoNewline
+        & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null; $global:LASTEXITCODE = 0
+        & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null; $global:LASTEXITCODE = 0   # twice: added once only
+        $up = Get-Content "$t\W3CrashFix.ini" -Raw
+        if (([regex]::Matches($up, '; Crash reports stay anonymous\.')).Count -ne 1 -or $up -notmatch 'Without nxs or git, no name is used\.\r\n; Allowed: letters, digits, _ and -, 60 characters at most\.' -or $up.Contains('40 characters at most')) { throw 'test_diag: an old ReportId note did not get the nxs lines once, or still says 40' }
+        if ($up -notmatch '(?m)^ReportId=' ) { throw 'test_diag: the note upgrade lost the ReportId line' }
         # Text before or after the id is kept (Onno, 18 Nov 2026). A completely own id is shelved for 1.7.0, and text in
         # the middle breaks the id: both replaced, like too long or other characters.
-        $mid = $rid.Substring(0, 8) + 'HAVOC' + $rid.Substring(8)
-        foreach ($case in @(@("Havoc_$rid", "Havoc_$rid"), @("$($rid)havoc", "$($rid)havoc"), @('Geralt_of_Rivia-1272', $null), @($mid, $null),
-                            @('bad id!', $null), @('Geralt1272', $null), @(('x' * 41), $null),
-                            @('Havoc_1337TestLulz_abc', $null))) {   # the test builds' id is reserved, in any case
+        $mid = $rid.Substring(0, 8) + 'CIRI' + $rid.Substring(8)
+        # 3.4.0: nxs (named by the Nexus Mods name) in any place, and room for a long name: 60 characters at most.
+        $long = 'nxs_' + ('N' * 39) + "_$rid"                                   # 60 characters: kept
+        foreach ($case in @(@("Ciri_$rid", "Ciri_$rid"), @("$($rid)ciri", "$($rid)ciri"), @('Geralt_of_Rivia-1272', $null), @($mid, $null),
+                            @("nxs_Geralt_$rid", "nxs_Geralt_$rid"), @("$($rid)_Geralt_nxs", "$($rid)_Geralt_nxs"), @("NXS-$($rid)-Geralt", "NXS-$($rid)-Geralt"),
+                            @($long, $long), @(($long + 'x'), $null), @("git_Geralt-of-Rivia_$rid", "git_Geralt-of-Rivia_$rid"), @("$($rid)-Geralt_git", "$($rid)-Geralt_git"),
+                            @('bad id!', $null), @('Geralt1272', $null), @(('x' * 61), $null),
+                            @('Ciri_1337TestLulz_abc', $null))) {   # the test builds' id is reserved, in any case
             $ini = Get-Content "$t\W3CrashFix.ini" -Raw
             Set-Content "$t\W3CrashFix.ini" ($ini -replace '(?m)^ReportId=.*$', "ReportId=$($case[0])") -Encoding ascii -NoNewline
             Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
@@ -410,15 +509,31 @@ END
         # reason (Onno: "notified that their id is invalid ... without revealing the reason"). It stays while the id
         # is the one the mod made, and goes once the user sets a usable id of their own.
         $iniText = Get-Content "$t\W3CrashFix.ini" -Raw; $now = IniVal "$t\W3CrashFix.ini" 'ReportId'
-        $notice = "; The ReportId you entered (Havoc_1337TestLulz_abc) can't be used, so a new random id was made: $now"
+        $notice = "; The ReportId you entered (Ciri_1337TestLulz_abc) can't be used, so a new random id was made: $now"
         if (([regex]::Matches($iniText, '; The ReportId you entered')).Count -ne 1 -or -not $iniText.Contains("$notice`r`nReportId=")) { throw 'test_diag: the refused report id is not reported in W3CrashFix.ini as expected' }
         foreach ($txt in @($iniText, (Get-Content "$t\W3CrashFix.activity.log" -Raw))) { if ($txt -match '(?i)reserved|test build') { throw 'test_diag: the reason for refusing the report id is given away' } }
         & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null; $global:LASTEXITCODE = 0
         if (-not (Get-Content "$t\W3CrashFix.ini" -Raw).Contains($notice)) { throw 'test_diag: the notice went away although the id is still the one the mod made' }
         $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
-        Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=Havoc_$now") -Encoding ascii -NoNewline
+        Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=Ciri_$now") -Encoding ascii -NoNewline
         & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null; $global:LASTEXITCODE = 0
         if ((Get-Content "$t\W3CrashFix.ini" -Raw).Contains('; The ReportId you entered')) { throw 'test_diag: the notice stayed after the user set a usable id' }
+        # 3.4.0: the mod maker's names can't be used in a report id, in any case and place. Released versions use a random id
+        # for that session only and leave W3CrashFix.ini as it is, without a notice; test builds use it (tested above).
+        foreach ($res in @("nxs_104Havoc_Havoc104_git_$rid", "hAvOc_$rid", "$($rid)-xhavocx")) {
+            $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
+            Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=$res") -Encoding ascii -NoNewline
+            Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+            & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
+            $global:LASTEXITCODE = 0
+            $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+            if ((IniVal "$t\W3CrashFix.ini" 'ReportId') -ne $res) { throw "test_diag: a released version changed the reserved ReportId=$res in W3CrashFix.ini" }
+            if ($cl -notmatch 'Report id: [0-9A-F]{16}\r?\n') { throw "test_diag: a released version used the reserved id $res (or no random one)" }
+            if ((Get-Content "$t\W3CrashFix.ini" -Raw).Contains('; The ReportId you entered')) { throw "test_diag: a released version wrote a notice about the reserved id $res" }
+        }
+        $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
+        Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=Ciri_$now") -Encoding ascii -NoNewline
+        'Test passed: reserved names in the report id (released versions: random id for the session, ini untouched)'
     }
     Remove-Item "$t\W3CrashFix.ini"
     # License dialog (since 3.0.0 the released mod itself; it is shown on every game version): without an acceptance in W3CrashFix.ini the mod asks. The test program presses the buttons
@@ -584,7 +699,7 @@ if (-not $CrashTest -and (Select-String -Path build\W3CrashFix.asi, build\dinput
 foreach ($f in 'build\W3CrashFix.asi', 'build\dinput8.dll') {
     if (-not (Select-String -Path $f -Pattern 'license: asking the user' -Encoding ascii -Quiet)) { throw "The license dialog is missing from $f." }
 }
-if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard). Do not release it.' }
+if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F6, F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard with slot 0, F3 / F4 with a slot far too large, F5 plays another mod hooking it). Do not release it.' }
 
 if ($Package) {
     $ver = (Select-String src\w3crashfix.c -Pattern '#define W3CF_VERSION "(.+)"').Matches[0].Groups[1].Value

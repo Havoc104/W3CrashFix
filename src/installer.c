@@ -23,10 +23,11 @@
 #include <wchar.h>
 #include "w3cf_license.h"   // the license text and its id, shared with the mod
 
-#define W3CF_VERSION   L"3.3.0-5.0.17"
+#define W3CF_VERSION   L"3.4.0-5.0.17"
 #define GAME_NAME      L"The Witcher 3: Wild Hunt Remastered"
-// Game patch 5.02 has file version 5.0.17.x. Since 3.0.0 W3CrashFix holds no fix of its own (that patch has it), so
-// the installer only says so when the game is older.
+// Game patch 5.02 has file version 5.0.17.x. Since 3.0.0 W3CrashFix no longer holds the descriptor heap fix (that patch
+// has it), so the installer only says so when the game is older. (Since 3.2.0 it fixes one other game bug again: the
+// game bug guard. Onno, 4 Dec 2026: "the mod reports crashes and fixes one".)
 #define GAME_502_BUILD 17
 #define UAL_URL        L"https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/latest"
 #define KOFI_URL       L"https://ko-fi.com/havoc104/tip"
