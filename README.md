@@ -2,9 +2,9 @@
 
 A crash reporter for **The Witcher 3: Wild Hunt Remastered** (**DX12**) on PC.
 
-When the game crashes, W3CrashFix saves a report on your PC that says what crashed and, where it can tell, why: where the game crashed and how it got there, which files were involved and their versions, which mods and add-ons were loaded, the state of the graphics card, and what happened just before (a loading screen, an alt-tab). The report's verdict tells you in plain words when another mod is the likely cause, and known crashes are recognised and explained, with tips: a graphics card that dropped out, the game bug the mod guards against, and a processor error. You can send the report in with one button. Nothing is ever sent by the mod itself.
+When the game crashes, W3CrashFix saves a report on your PC that says what crashed and, where it can tell, why: where the game crashed and how it got there, which files were involved and their versions, which mods and add-ons were loaded, the state of the graphics card, and what happened just before (a loading screen, an alt-tab). The report's verdict tells you in plain words when another mod is the likely cause, and known crashes are recognised and explained, with tips: a graphics card that dropped out, a game bug right after loading, and a processor error. You can send the report in with one button. Nothing is ever sent by the mod itself.
 
-It changes no game files. Since 3.2.0 it also guards against one known bug in the game, while the game runs: see [the game bug guard](#since-320-a-guard-against-a-game-bug-right-after-loading).
+It changes no game files. It also guards against three known bugs in the game, while the game runs: one [right after loading](#since-320-a-guard-against-a-game-bug-right-after-loading) and [two lists the game can overfill](#since-350-guards-for-two-lists-the-game-can-overfill) (experimental).
 
 ### Since 3.0.0: no longer a fix, because the game has it
 
@@ -15,14 +15,14 @@ W3CrashFix started as a fix for one crash: the game's DX12 renderer leaked descr
 So the fix is obsolete, and from 3.0.0 on W3CrashFix no longer contains it. What is left is the part that grew around it: the crash reporter.
 
 - **On game version 5.02 or newer:** this is the version for you.
-- **On an older game version:** please update the game. W3CrashFix 3.0.0 does not fix the descriptor heap crash, and its log, its crash report and the installer say so. If you can't update, [2.3.0](https://github.com/Havoc104/W3CrashFix/releases/tag/v2.3.0-5.0.16) is the last version with the fix.
+- **On an older game version:** please update the game. W3CrashFix 3.0.0 and newer do not fix the descriptor heap crash; the log, the crash report and the installer say so. If you can't update, [2.3.0](https://github.com/Havoc104/W3CrashFix/releases/tag/v2.3.0-5.0.16) is the last version with the fix.
 - **We only look at crash reports from game version 5.02 or newer, made by W3CrashFix 3.0.0 or newer.** Logs and crash dumps from older versions of the game or of W3CrashFix are no longer accepted: they are deleted without being analysed. If you're on an older version, please update first.
 
 **Video (3 minutes):** [how the crash worked, and the fix](https://youtu.be/0h5bh2ZFebU).
 
 ### Known issue: "Gpu Crash for unknown reasons"
 
-The graphics card drops out, and the game stops itself with "Gpu Crash for unknown reasons". The crash logs players sent showed that it happens on games with and without mods, on eight players' PCs, four of them with a 6 GB graphics card. It is a matter of the graphics driver or the hardware. A mod can't prevent it, so we no longer look into it. W3CrashFix does not cause it: where a report had a call stack, W3CrashFix's own code wasn't in it. The crash report recognises this crash on every game version and tells you why Windows stopped the graphics card.
+The graphics card drops out, and the game stops itself with "Gpu Crash for unknown reasons". The crash logs players sent showed that it happens on games with and without mods, on twelve players' PCs, four of them with a 6 GB graphics card. It is a matter of the graphics driver or the hardware. A mod can't prevent it, so we no longer look into it. W3CrashFix does not cause it: where a report had a call stack, W3CrashFix's own code wasn't in it. The crash report recognises this crash on every game version and tells you why Windows stopped the graphics card.
 
 Things that may help:
 - Update your graphics driver.
@@ -40,6 +40,17 @@ Things that may help:
 - Check the processor's temperature while playing.
 - Send the crash log: it helps to see how often this happens.
 
+An overclock or EXPO is not wrong in itself: our own test PC runs its processor with Precision Boost Overdrive and a raised boost clock, and its memory with EXPO (see [Tested with](#tested-with)), and has never had this crash. But one processor can be stable at a setting where another of the same model is not, and a setting can work for months and then fail in one heavy game. That is why trying once without it is the test.
+
+**Experimental, off by default: retrying instead of crashing.** W3CrashFix cannot prevent this error, but it can answer it differently. With `CpuErrorRetry=1` in `W3CrashFix.ini`, the mod tells Windows to carry on at the same place when this exact error happens, instead of letting the game crash. It does that at most 3 times per game session and writes a line in `W3CrashFix.activity.log` each time; a fourth error in the same session crashes as before, and the crash report says how often it was retried.
+
+Read this before you switch it on:
+- The retry repairs nothing. The cause stays: the processor, its settings (an overclock, an undervolt, memory speed, heat) or a program outside the game.
+- With the retry on, the game goes on after an error that normally stops it. A processor that makes this error can make other errors that nobody notices, in the game and in other programs, save games included.
+- So it is off by default, the mod never asks you to switch it on, and you use it at your own risk. Look for the cause first, with the tips above.
+- It has been tested with a simulated error only. We know this crash only from players' crash reports and have never had it on our own PC, so whether the retry carries a game through a real one is not known. A log with a "processor error retry" line helps to find out.
+- The crash report of this crash names the setting and its risk, and with the retry on it says how often it stepped in.
+
 ### Since 3.2.0: a guard against a game bug right after loading
 
 A crash dump of the author's own game and a crash log a player sent showed the same crash on two different PCs that share no mods: right after loading, the game crashed at `witcher3.exe+0x1F1D509` or `+0x1EFB491`, by the same route. The dump showed why. Two of the game's functions count their slots from 1 and take -1 as "no slot", but sometimes they are handed slot 0, and then they read far outside their table. That is a bug in the game itself, not in a mod.
@@ -56,42 +67,59 @@ W3CrashFix 3.2.0 has a **game bug guard** for it: it makes those two functions t
 - **You can switch it off** with `GameBugGuard=0` in `W3CrashFix.ini` (see [Settings](#settings)). Then the game's code is not touched at all.
 - **The crash report recognises this crash**, with the guard on or off, and the report page says it is a bug in the game. Its advice follows what the guard was doing: switched off, kept off by another mod, or on.
 
+### Since 3.5.0: guards for two lists the game can overfill
+
+Crash dumps from two players showed the same kind of mistake in two places of the game: it keeps a list with a fixed number of places, and does not check whether the list is full before it adds something. One entry too many overwrites the data behind the list, and the game crashes soon after. Both are bugs in the game itself.
+
+- **The texture list** has room for 8,192 textures. A game with more than 270 mods went over it in three crashes (`witcher3.exe+0x1C9C7AC` once and `+0x1C9BC99` twice). With that many mods, the game can end up with more textures than the list can hold.
+- **The list of world objects** has room for 102,400. In a game without any mods it held 42 too many (crash at `+0x2686D7E`): the game adds the new objects before it removes the old ones. Why that game wanted so many objects is not known.
+
+W3CrashFix 3.5.0 stops both lists when they are full: what no longer fits is left out, and the game goes on.
+
+- **Black trees or bushes? The game's texture list may be full.** That is what left-out textures looked like in our test: plain black trees and bushes, also after fast travel. The activity log then has a line with `texture list is full`, which says this too. Fewer mods that add textures may help. Without such a line, the black has another cause.
+- **Left-out world objects** can be added by the game at a later update, when there is room again. In our test we saw nothing missing, but with a full list that is possible.
+- **How it was tested:** in the game, with a test build that calls the lists full much earlier (at 4,500 textures and at 12,000 objects). The game ran for about 9 and about 14 minutes with a full list, fast travel included, and didn't crash. Our own game doesn't reach the real limits, so the guards have not been seen at work there. That is why they are called experimental.
+- **You can see when they act.** At every start the activity log says whether both guards are on, and it shows roughly how large the lists get. When a list is full, the log says so, at most once a minute. If you find `texture list is full` or `world objects is full` in your log, please send it.
+- **Game version 5.0.17 (patch 5.02) only.** On any other game code both guards stay off, and the log says so.
+- **The same setting switches them off:** `GameBugGuard=0` in `W3CrashFix.ini` switches off all guards, and the game's code is not touched at all.
+
 ### What W3CrashFix can't do
 
-W3CrashFix reports crashes. Apart from the one game bug above, it does not fix them. A report can tell you where to look:
+W3CrashFix reports crashes. Apart from the three game bugs above, it does not prevent them. A report can tell you where to look:
 
 - **Graphics driver and hardware problems.** The graphics card dropping out because of the driver, an overclock or undervolt, heat or power, or the processor reporting an error for the same kind of reasons. A mod can't repair a driver, a card or a processor.
 - **Crashes caused by other mods.** A conflict between mods, an outdated script extender, or a mod that doesn't fit this game version. The report says so when another mod is the likely cause, and names the file when it is in the call stack (for a known crash it names the file without blaming it). The fix belongs in that mod, or in removing it; its author is the one to ask.
 - **Running out of memory.** When the graphics card or the PC simply has too little memory for the chosen settings and mods, lower settings help; a mod can't add memory.
 - **Freezes and hangs.** When the game stops responding without crashing, W3CrashFix sees no crash and writes no crash log.
-- **Other bugs in the game.** W3CrashFix guards against one bug in the game. Crash reports help to find others: when one turns out to be a bug in the game, we try to guard against it as well. A guard is added only once tests show it is safe, and like the first one it writes a line in the log each time it acts, so crash reports show whether it works. Until then, it is for CD PROJEKT RED to fix.
+- **Other bugs in the game.** W3CrashFix guards against three bugs in the game, all found through crash reports and crash dumps. When another crash turns out to be a bug in the game, we try to guard against it as well. A guard is added only when it worked in our tests, and the log shows when it acts, so crash reports show whether it works. Until then, it is for CD PROJEKT RED to fix.
 
 ## Requirements
 
 - The Witcher 3: Wild Hunt Remastered, **game version 5.02 or newer** (`witcher3.exe` in `bin\x64_dx12`). It runs on older versions too, but see above.
 - **DX12 mode only.** The DX11 executable (`bin\x64`) is not covered.
-- **Any store version.** The crash reporter works on every store version. The game bug guard is switched on where it finds the game's two functions and no other mod has changed them (see [above](#since-320-a-guard-against-a-game-bug-right-after-loading)); the log says whether it is. It was made and tested on the Steam version.
+- **Any store version.** The crash reporter works on every store version. The game bug guard is switched on where it finds the game's two functions and no other mod has changed them (see [above](#since-320-a-guard-against-a-game-bug-right-after-loading)); the log says whether it is. The two list guards need the code of game version 5.0.17. All guards were made and tested on the Steam version.
 
-**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.4.0-5.0.17` is mod version 3.4.0, tested with game version 5.0.17 (5.02 Steam).
+**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.5.0-5.0.17` is mod version 3.5.0, tested with game version 5.0.17 (5.02 Steam).
 
 ### Tested with
 
 - The Witcher 3: Wild Hunt Remastered, Steam version, 5.0.17 (5.02 Steam), DirectX 12.
 - Ryzen 9 9950X3D, 64 GB RAM, RTX 5090 (32 GB), Windows 11, NVIDIA drivers 32.0.16.2114 and 32.0.16.2135.
+- Not at stock settings: the processor runs Precision Boost Overdrive with a +200 MHz boost override; the memory is DDR5-6000 CL30 with EXPO on; the graphics card is overclocked (+350 MHz core, +1500 MHz memory).
 - 4K, exclusive fullscreen, HDR, VSync on, 60 fps limit (applies to the base frame rate).
 - All graphics settings at maximum, path tracing on, NVIDIA HairWorks on.
-- DLSS 5 in Quality mode with Ray Reconstruction and dynamic frame generation, through the RenoDX DLSS add-on by ShortFuse (build 2026-10-16) with ReShade 6.8.0, in DLSS-NR mode, with `nvngx_dlssnr.dll` 310.8.SF. Installed with DLSS5oneclick.
-- Other mods: Improved Horse Controls, Fast Pause Menu, Smooth Menus.
+- DLSS 5 in Quality mode with Ray Reconstruction and dynamic frame generation, through the RenoDX DLSS add-on by ShortFuse (build 2026-10-16) with ReShade 6.8.0, in DLSS-NR mode, with `nvngx_dlssnr.dll` 310.8.SF. Installed with DLSS5oneclick. Also the RenoDX add-on for The Witcher 3 (build 2026-10-15).
+- Other mods: Improved Horse Controls, Fast Pause Menu, Smooth Menus, The Black Patch Project.
 
 Other ways of installing DLSS 5 (for example DLSS Manager) are untested.
 
 ### Other mods
 
-W3CrashFix changes no game files and no scripts, and the game's code in one place only (the game bug guard, while the game runs), so it should work alongside other mods (a mod that changes the same two game functions is the exception: see the game bug guard). That can't be promised for every mod: only what is listed under "Tested with" has actually been played with.
+W3CrashFix changes no game files and no scripts, and the game's code only for its guards (in four places, while the game runs), so it should work alongside other mods (a mod that changes the same two game functions is the exception: see the game bug guard). That can't be promised for every mod: only what is listed under "Tested with" has actually been played with.
 
 **A crash report names your mods.** In-game mods are the ones the game itself loads: the folders in the game's `Mods` folder, and add-ons in its `DLC` folder. A folder there without a `content` folder inside (for example an unpacked `bin` or `W3CrashFix-docs` folder) is not a mod to the game, so it isn't counted; the log names it once. The mod notes their folder names at the start of its log, and a crash report lists them. Nothing is switched off because of a mod. The log and the crash report also list the other DLL and ASI files loaded from the game folder that are not the game's own (an ASI loader, ReShade, RenoDX, DLSS add-ons, a script extender, other ASI plugins), with their versions.
 
-**When another mod is the likely cause, the report says so.** If a file that is not part of the game or Windows is in the call stack of the crash, the verdict names it and says the crash is most likely caused by that mod or add-on. For a known crash it is named without blaming it: the game bug and the processor error are not caused by mods. If the game runs mods but none of them is in the call stack, the verdict says another mod is a likely cause and gives the numbers. In both cases the author of that mod is the one to ask. For an add-on version that shows up in several players' reports (so far the script extender tw3se.dll 1.4.4.0), the verdict also names that version and suggests checking for a newer one. We don't investigate crashes of modded games.
+**When another mod is the likely cause, the report says so.** If a file that is not part of the game or Windows is in the call stack of the crash, the verdict names it and says the crash is most likely caused by that mod or add-on. For a known crash it is named without blaming it: the game bug and the processor error are not caused by mods. If the game runs mods but none of them is in the call stack, the verdict says another mod is a likely cause and gives the numbers. In both cases the author of that mod is the one to ask. When the crash happened inside the graphics driver's own file, the verdict says that too (since 3.5.0) and suggests another driver version; that alone doesn't prove the driver is the cause. For an add-on version that shows up in several players' reports (so far the script extender tw3se.dll 1.4.4.0), the verdict also names that version and suggests checking for a newer one. We don't investigate crashes of modded games.
 
 ## Installation
 
@@ -134,9 +162,11 @@ The installer shows your game version, and says so when it is older than patch 5
 Start the game and accept the license if the window appears (see below). Then open the mod's activity log, `<game folder>\bin\x64_dx12\W3CrashFix.activity.log`. It should contain:
 
 ```
-==== W3CrashFix 3.4.0-5.0.17 (...) loaded, pid ... ====
+==== W3CrashFix 3.5.0-5.0.17 (...) loaded, pid ... ====
 game: exe timestamp ... (patch 5.02 or newer)
 game bug guard: on - ...
+texture list guard: on (experimental) - ...
+object list guard: on (experimental) - ...
 hooks installed: yes (...)
 ```
 
@@ -155,6 +185,7 @@ GpuCrashDetails=0
 CrashDump=0
 DefaultsSet=3
 GameBugGuard=1
+CpuErrorRetry=0
 ```
 
 - `LicenseAccepted`: the license text you accepted. See [The license window](#the-license-window).
@@ -164,7 +195,8 @@ GameBugGuard=1
 - `DefaultsSet`: written by the mod to remember which default settings your file has already been given. Leave it as it is.
 - `CrashDump`: set it to `1` to also save a crash dump, `W3CrashFix.crash.dmp`, next to the crash log. A dump shows what the game was working on when it crashed, much more than the log can. It can contain bits of the game's memory, such as file paths with your Windows user name, so it is off by default and you choose whether to send it. Expect a few MB up to a few tens of MB. After an unknown crash the mod offers to switch this on at the next game start; you can turn it off again here at any time.
 - `UnknownCrashPending`: written by the mod after an unknown crash, so that it can offer a crash dump at the next game start. Leave it as it is.
-- `GameBugGuard`: `1` (the default) switches on the [game bug guard](#since-320-a-guard-against-a-game-bug-right-after-loading). Set it to `0` and the game's code is not touched at all. A change takes effect at the next game start.
+- `GameBugGuard`: `1` (the default) switches on the [game bug guard](#since-320-a-guard-against-a-game-bug-right-after-loading) and the [two list guards](#since-350-guards-for-two-lists-the-game-can-overfill). Set it to `0` and the game's code is not touched at all. A change takes effect at the next game start.
+- `CpuErrorRetry`: experimental, `0` (off) by default. `1` makes the mod retry the ["processor error"](#known-issue-the-processor-reported-an-error) instead of letting the game crash, at most 3 times per session. It has a risk, explained there and in the note above the setting: read it first. A change takes effect at the next game start.
 
 ### The license window
 
@@ -206,7 +238,7 @@ The mod notices a crash and helps you report it:
 
 **Which reports we look at.** Reports from game version 5.02 or newer, made by W3CrashFix 3.0.0 or newer. Logs and crash dumps from older versions of the game or of W3CrashFix are no longer accepted: they are deleted without being analysed. A report from a game without other mods, or with only a few, tells the most: a crash that also happens on a clean game points at the game itself, and that is what we look for. A crash that only happens with mods points at one of them, and the report says so. Sending a report is not a promise that anything comes of it.
 
-**No crash? Your log is welcome too.** A session without a crash shows how the game behaves when all goes well, and can be compared with sessions that crashed. To send it, open `W3CrashFix-send-log.html` in the game's `bin\x64_dx12` folder (the mod writes it at every game start). It has the same **Send** button as the report page, for `W3CrashFix.activity.log`. Send it after you close the game and before you start it again; at the next start the log becomes `W3CrashFix.activity.previous.log`, which you can send instead.
+**No crash? Your log is welcome too.** A session without a crash shows how the game behaves when all goes well, and can be compared with sessions that crashed. To send it, open `W3CrashFix-send-log.html` in the game's `bin\x64_dx12` folder (the mod writes it at every game start). It has the same **Send** button as the report page, for `W3CrashFix.activity.log`. That log is the file to send, not the page itself. Send it after you close the game and before you start it again; at the next start the log becomes `W3CrashFix.activity.previous.log`, which you can send instead.
 
 The game's own crash reporter may also appear after a crash. That one reports to the game's developers; the W3CrashFix page is only about this mod. You can use both.
 
@@ -220,7 +252,7 @@ Use **Uninstall** in the installer, or delete `dinput8.dll` (standalone) or `W3C
 
 ### How the crash reporter works
 
-The mod is loaded into the game as `dinput8.dll` or as an ASI plugin. It registers a crash handler, and it hooks the D3D12 calls that create and release descriptor heaps, so that its log can show heap counts and which file created a heap. When the game crashes, the handler writes down the exception, the registers and the call stack, asks D3D12 whether the graphics device is still there (and why not, if it is gone), and saves the report. To name the places in a call stack it reads the game's own unwind data, as a debugger does. Apart from the game bug guard (below), it changes no game code.
+The mod is loaded into the game as `dinput8.dll` or as an ASI plugin. It registers a crash handler, and it hooks the D3D12 calls that create and release descriptor heaps, so that its log can show heap counts and which file created a heap. When the game crashes, the handler writes down the exception, the registers and the call stack, asks D3D12 whether the graphics device is still there (and why not, if it is gone), and saves the report. To name the places in a call stack it reads the game's own unwind data, as a debugger does. Apart from the guards (below), it changes no game code.
 
 ### How the game bug guard works
 
@@ -228,6 +260,12 @@ The two game functions are at `witcher3.exe+0x1EFB0A0` and `+0x1EFB470`. Each ta
 
 At the game's start, before it loads anything, the mod first compares the code of both functions, and of the read that crashes, with the code of 5.0.17. If that code is not at the 5.0.17 addresses, it searches the game's executable code for it (since 3.3.0). The search skips the bytes a rebuild of the game changes: jump distances, the address of the function A calls, and the numbers that describe the table (its start, its entry size). It accepts a result only if each function is found exactly once, A's call leads to the function with the read that crashes, and each function's "no slot" jump leads to a plain return, which is what the guard's own instructions rely on. The search was tried on the 5.0.17 game file, where it finds exactly the two tested functions, and on the game build that comes with REDkit, where it finds nothing and the guard would stay off. At every start the log also shows a self-test of the search, on a made-up piece of code with the functions at other places. Only if all of this matches does it replace the first instruction of each function with a jump to a few instructions of its own, in memory near the game. Before patching, it also checks that neither function already starts with another mod's jump; if one does, the guard stays off and the log says where the jump goes. Those instructions do the game's own -1 check, then one unsigned compare: slot 0, and since 3.4.0 any slot above 234,861 (the end of the table on 5.0.17), gets the same plain return as "no slot", and is counted, with the slot and the address of the caller. On game versions found by the search the limit is off and only slot 0 is skipped. Any other slot goes back into the game's function as before. Every 2 seconds the mod looks at the counts, writes a log line for each new skip, and checks that its own jumps are still in place: if another mod changed one, the log says so once.
 
+### How the two list guards work
+
+Both put one jump in the game's code, to a few instructions of their own in memory near the game, and only if the code around that place is byte for byte that of 5.0.17. There is no code search for them.
+
+- **Texture list:** the function at `witcher3.exe+0x1C9AD90` adds a texture. It takes a free place if there is one, else it adds a place at the end (`+0x1C9AE00`), without looking at the limit of 8,192. With the list full, the guard goes to the function's own exit, which releases the list's lock, and lets it return 0. That is the game's own answer for "not added", and the three places that call the function accept it.
+- **World objects:** the function at `+0x2686830` brings the list up to date. It first adds the newly wanted objects and then removes the old ones; its check against 102,400 comes after the adding, and only does something when a debugger is attached. With the list full, the guard goes on to the next object (`+0x2686AD0` to `+0x2686B12`), before the object is made or marked as added, so a later update can still add it. The game does this many times a second and tries the same objects again each time, so the number of skips in the log is not a number of objects.
 
 ### History: the descriptor page leak (fixed by the game in patch 5.02)
 
@@ -245,6 +283,24 @@ The bug was in the case where the GPU keeps up with the CPU. A page's last fence
 ## Changelog
 
 The name after a line says whose idea it was: Havoc's, Claude's, Qwen's, or something a player's log showed.
+
+### 3.5.0-5.0.17
+
+- **Texture list guard**, experimental: the game's list of textures has room for 8,192, and the game doesn't check whether it is full. With very many mods it can go over and crash. The guard leaves out the textures that no longer fit, and the log says so. Left-out textures can show as black trees or bushes. - Claude, from a player's crash dumps
+- **Object list guard**, experimental: the same kind of bug in the game's list of world objects (room for 102,400), seen in a game without mods. The guard leaves out what does not fit, and the game can add it later. - Claude, from a player's crash dump
+- Both guards work on game version 5.0.17 only, and `GameBugGuard=0` in `W3CrashFix.ini` switches them off together with the game bug guard. - Claude
+- Processor error retry, experimental and **off by default**: with `CpuErrorRetry=1` in `W3CrashFix.ini`, the mod lets the game carry on after a processor error instead of crashing, at most 3 times per game session. It repairs nothing and has a risk: read the note above the setting first. The crash report of this crash names the setting. - Havoc, Claude
+- Crash report: when the game crashes inside the graphics driver's own file, the verdict now says so, names the file and its version, and gives advice (another driver version, no overclock or undervolt). - Claude, from a player's log
+- Send page: it now says more clearly which file to send, and that the page itself is not the log. - Claude, from players' uploads
+- Report page and send page: the list of what a log can contain now also names the file names of other DLL and ASI mods in the game folder, as the README already did. - Claude
+- A crash inside W3PtSlotFix.asi gets its own advice: it probably comes from the game bug that the game bug guard stops, so try without that file. - Havoc, Claude, from a player's log
+- Corrected: W3PtSlotFix.asi fixes a different bug (a violet glow on clothing under path tracing). 3.4.0 said it seemed to be meant for the same game bug as our guard. - Havoc, Claude
+- W3CrashFix.ini: the note above GameBugGuard now explains all three guards, and that the game bug guard stays off when another mod has already changed the same game code. A note written by an earlier version is replaced once, at the next game start; your value stays as it is. - Claude
+- The installer's subtitle names the game bug guard, and the license window says that the mod blocks known game bugs. - Claude
+
+**Do I need to update?** It's recommended on game version 5.0.17 (patch 5.02), most of all if you play with very many mods: the two new guards stop two ways the game can crash. They are experimental; `GameBugGuard=0` switches them off.
+
+**Thanks to everyone who uploaded logs and crash dumps.** Both new guards exist because players sent a crash dump with their log.
 
 ### 3.4.0-5.0.17
 
@@ -471,6 +527,7 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 .\build.ps1            # builds build\dinput8.dll, build\W3CrashFix.asi and the installer
 .\build.ps1 -Package   # also creates the release zips in dist\
 .\build.ps1 -CrashTest # test build with keys that crash the game on purpose; never packaged or released
+.\build.ps1 -WindowTest # also tests the windows that open after a crash; opens a folder window and your browser
 .\Install-W3CrashFix.ps1 [-Asi] [-Uninstall] [-GamePath <game folder>]
 ```
 
@@ -478,16 +535,18 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 - `src\w3crashfix.c`: the mod.
 - `src\w3cf_license.h`: the license text as shown to the user, shared by the mod and the installer.
 - `src\test_harness.c`: loads the DLL outside the game and exercises the D3D12 hooks.
-- `src\test_diag.c`: test for the game version line, the caller names in the log, the crash report, the settings file, the license window, the crash-dump offer and the processor-error crash. `build.ps1` builds and runs it.
-- `src\test_addon.c`, `src\test_addon.def`, `src\test_addon.rc`: a stand-in add-on (named `tw3se.dll`, or `W3PtSlotFix.asi`, in the test) that crashes on purpose, for the add-on tests.
+- `src\test_diag.c`: test for the game version line, the caller names in the log, the crash report, the settings file, the license window, the crash-dump offer, the guards and the processor-error crash. `build.ps1` builds and runs it.
+- `src\test_addon.c`, `src\test_addon.def`, `src\test_addon.rc`: a stand-in add-on (named `tw3se.dll`, `W3PtSlotFix.asi` or `amdxc64.dll` in the tests) that crashes on purpose, for the add-on tests.
 - `src\installer.c`, `src\installer.rc`, `src\installer.manifest`: the installer. Both mod files are embedded in it.
 - `src\installer-icon.svg`, `src\installer.ico`: the installer's icon, the cat from the project's banner.
 
 ## FAQ
 
-**Does it fix crashes?** One. Up to 2.3.0 it fixed the descriptor heap crash; game patch 5.02 fixes that one in the game. Since 3.0.0 W3CrashFix reports crashes and tells you what it can about the cause. Since 3.2.0 its game bug guard also stops one bug in the game that can crash it right after loading (see [above](#since-320-a-guard-against-a-game-bug-right-after-loading)).
+**Does it fix crashes?** A few. Up to 2.3.0 it fixed the descriptor heap crash; game patch 5.02 fixes that one in the game. Since 3.0.0 W3CrashFix reports crashes and tells you what it can about the cause. Since 3.2.0 its game bug guard also stops one bug in the game that can crash it right after loading (see [above](#since-320-a-guard-against-a-game-bug-right-after-loading)), and since 3.5.0 two experimental guards stop the game from overfilling two of its lists (see [above](#since-350-guards-for-two-lists-the-game-can-overfill)).
 
-**Does it change performance?** No. It mostly watches. The game bug guard adds a few instructions to two game functions. With `GpuCrashDetails=1` it may cost a little frame rate on some PCs, which is why that is off by default.
+**Why are my trees or bushes black?** If `W3CrashFix.activity.log` has a line with `texture list is full`, the game has more textures than its list can hold, and the guard left some out instead of letting the game crash. Fewer mods that add textures may help. Without such a line, it has another cause.
+
+**Does it change performance?** Not that we noticed. It mostly watches. The guards add a few instructions to four game functions. With `GpuCrashDetails=1` it may cost a little frame rate on some PCs, which is why that is off by default.
 
 **I'm on an older game version. What now?** Update the game: patch 5.02 has the fix built in. If you can't, W3CrashFix 2.3.0 is the last version with the fix.
 
@@ -499,7 +558,7 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 
 > I'm Havoc, just a guy trying out vibe coding for the first time: I describe what I want, and an AI writes the code. W3CrashFix is a side project that I made with Claude, and it works far better than I ever expected.
 
-The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. 3.2.0 and 3.3.0 were made with Claude Opus 5.5, and 3.4.0 with Claude Opus 5.5 and Claude Fable 5.2; the two new explanations in W3CrashFix.ini in 3.3.0 were drafted by Qwen and reviewed by Claude. Everything was tested over many hours of play before publishing.
+The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. 3.2.0 and 3.3.0 were made with Claude Opus 5.5, 3.4.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.5.0 with Claude Fable 5.2 and Claude Opus 5.5; the two new explanations in W3CrashFix.ini in 3.3.0 were drafted by Qwen and reviewed by Claude. Everything was tested over many hours of play before publishing.
 
 **Who did what.** The bug was only found because I let Claude analyse my crash dumps, and the technical explanations in this README were drafted by Claude. Since version 1.0.0, most changes were my ideas and every decision was mine; Claude worked out the details and wrote the code. For example, I wanted the mod to open the crash log after a crash and let players send it to me; showing that in a single browser page was Claude's idea, so a crashing game opens one window instead of several.
 
@@ -513,6 +572,7 @@ The crash analysis and the code were made with Claude (by Anthropic): the origin
 - **3.2.0:** Claude found the game bug in Havoc's crash dump and a player's crash log, and wrote the game bug guard, its test keys, the known crash and the texts. Havoc asked for the guard and the known crash, and tested them in the game.
 - **3.3.0:** Havoc asked for a way to keep the guard working on game versions it was not tested on, and for the story and the explanations in the ini, and tested the guard in the game. Claude wrote the code search, its self-test and the texts, and tried the search on the 5.0.17 and REDkit game files. Qwen drafted the two new explanations in W3CrashFix.ini and their build check; Claude reviewed them.
 - **3.4.0:** Claude worked out the processor error and the too-large slot from players' logs and a crash dump, and wrote the code, the tests and the texts. Havoc asked for the guard to check for other mods on its functions, for add-ons to be named without blame, for the experimental slot limit and for the opt-in names in the report id, and tested the test keys in the game.
+- **3.5.0:** Claude found the two overfilled lists in players' crash dumps, and wrote the guards, the processor error retry, the graphics driver advice, the clearer send page, the tests and the texts. Havoc asked for the processor error retry, with its risk explained and off by default, and for the advice about W3PtSlotFix.asi, gave the go for both list guards, and tested them in the game.
 
 ## Support
 

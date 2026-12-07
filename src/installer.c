@@ -23,7 +23,7 @@
 #include <wchar.h>
 #include "w3cf_license.h"   // the license text and its id, shared with the mod
 
-#define W3CF_VERSION   L"3.4.0-5.0.17"
+#define W3CF_VERSION   L"3.5.0-5.0.17"
 #define GAME_NAME      L"The Witcher 3: Wild Hunt Remastered"
 // Game patch 5.02 has file version 5.0.17.x. Since 3.0.0 W3CrashFix no longer holds the descriptor heap fix (that patch
 // has it), so the installer only says so when the game is older. (Since 3.2.0 it fixes one other game bug again: the
@@ -550,7 +550,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HWND t = ctl(L"STATIC", L"W3CrashFix " W3CF_VERSION, 0, 16, 14, 528, 24, 0);
         SendMessageW(t, WM_SETFONT, (WPARAM)g_bold, TRUE);
         // 2.0.0 (Onno, 20 Nov 2026, "do it"): the subtitle names the diagnostics too, like the README and Nexus description
-        ctl(L"STATIC", L"Crash reporter for " GAME_NAME L" (DirectX 12).", 0, 16, 40, 528, 20, 0);
+        // 3.5.0 (Onno, 5 Dec 2026, "do your thing"): names the game bug guard too, like the license intro; 482 of 528 px
+        ctl(L"STATIC", L"Crash reporter and game bug guard for " GAME_NAME L" (DirectX 12).", 0, 16, 40, 528, 20, 0);
         ctl(L"STATIC", L"Game folder:", 0, 16, 70, 528, 18, 0);
         g_path = ctl(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 16, 90, 432, 24, ID_PATH);
         ctl(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, 456, 89, 88, 26, ID_BROWSE);

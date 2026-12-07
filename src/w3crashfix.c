@@ -7,7 +7,7 @@
 // What remains: when the game crashes, whatever the cause, the mod saves a crash report on the player's PC and shows
 // a page that explains it. It also logs descriptor heap statistics to W3CrashFix.activity.log next to the module.
 // Built as dinput8.dll (standalone proxy) or W3CrashFix.asi (for Ultimate ASI Loader). The mod changes no file of the
-// game; in memory it changes game code only for the game bug guard (3.2.0; since 3.3.0 also where its code search finds the two functions in another game version; see there).
+// game; in memory it changes game code only for the texture list guard and the object list guard (3.5.0) and the game bug guard (3.2.0; since 3.3.0 also where its code search finds the two functions in another game version; see there).
 
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -853,9 +853,264 @@ static void sg_caller(void *a, char *out, size_t n) {
         snprintf(out, n, "%s+0x%llX", name, (unsigned long long)((unsigned char *)a - (unsigned char *)h));
     } else snprintf(out, n, "%p", a);
 }
+// ---------------------------------------------------------------- texture list guard (3.5.0, EXPERIMENTAL; Onno, 6 Dec 2026: "Yes, write it")
+// Found in two crash dumps of one player with more than 270 mods (crashes at 5.0.17 +0x1C9C7AC and +0x1C9BC99, 12 minutes
+// apart). The game keeps a list of textures with room for exactly 8,192 (object+0x20, 0x28 bytes each, up to +0x50020).
+// Its add function (+0x1C9AD90) reuses a free place if there is one, else it adds a place at the end, and it never checks
+// whether the list is full. Place 8,193 lies on top of the list's own data behind it, and the game crashes soon after.
+// The guard sits where a place is added at the end (+0x1C9AE00, under the list's lock). With 8,192 places in use it goes
+// to the function's own exit (+0x1C9AE45), which releases the lock, and makes it return 0: the game's own "not added"
+// answer, which its three callers store as "not in the list". Else the two replaced instructions run as before.
+// Seen in the game (7 Dec 2026, test limit 4,500): trees and bushes stay black, no crash. Only on the tested 5.0.17 code (no
+// code search). Same setting as the game bug guard: GameBugGuard=0 leaves the game untouched.
+// The log shows how large the list gets and every texture left out. Test builds: TextureListTestLimit=N in W3CrashFix.ini
+// sets a lower limit, so that an ordinary game reaches it, and the stub is tested at every start.
+#define TL_CODE   0x1C9ADDCu                         // the checked code: from "take the list" to the function's ret
+#define TL_SITE   0x1C9AE00u                         // lea eax,[rcx+1] / mov r8d,0xFFFF (9 bytes): a place is added at the end
+#define TL_CONT   0x1C9AE09u                         // after those two instructions
+#define TL_EXIT   0x1C9AE45u                         // releases the lock, returns edi + 1
+#define TL_MAX    0x2000u                            // the list's room: (0x50020 - 0x20) / 0x28
+#ifdef W3_CRASHTEST
+#define TL_STEP   64                                 // test builds log the list's growth in small steps
+#else
+#define TL_STEP   1024
+#endif
+static const unsigned char tl_code[] = {             // +0x1C9ADDC .. +0x1C9AE81
+    0x48,0x8b,0x56,0x40,0x8b,0x4a,0x10,0x0f,0xb7,0xba,0x20,0x00,0x05,0x00,0x3b,0xf9,
+    0x73,0x12,0x48,0x8d,0x0c,0xbf,0x0f,0xb7,0x44,0xca,0x20,0x66,0x89,0x82,0x20,0x00,
+    0x05,0x00,0xeb,0x2a,0x8d,0x41,0x01,0x41,0xb8,0xff,0xff,0x00,0x00,0x89,0x42,0x10,
+    0x0f,0xb7,0xf9,0x48,0x8d,0x0c,0x89,0x66,0x44,0x89,0x44,0xca,0x20,0xc6,0x44,0xca,
+    0x40,0x01,0x48,0x8b,0x46,0x40,0x66,0x44,0x89,0x80,0x20,0x00,0x05,0x00,0x0f,0xb7,
+    0xc7,0x48,0x8b,0xd5,0x48,0x8d,0x0c,0x80,0x48,0x8b,0x46,0x40,0x48,0x8d,0x49,0x04,
+    0x48,0x8d,0x0c,0xc8,0xe8,0x3b,0x9c,0x6c,0xfe,0x8b,0x53,0x08,0x33,0xc0,0x83,0xea,
+    0x01,0x89,0x53,0x08,0x75,0x02,0x89,0x03,0xb9,0xff,0xff,0xff,0xff,0xf0,0x0f,0xc1,
+    0x4b,0x04,0x83,0xe9,0x01,0x7e,0x07,0x85,0xd2,0x75,0x03,0x86,0x43,0x0c,0x48,0x8b,
+    0x5c,0x24,0x30,0x8d,0x47,0x01,0x48,0x8b,0x7c,0x24,0x38,0x48,0x8b,0x6c,0x24,0x40,
+    0x48,0x83,0xc4,0x20,0x5e,0xc3 };
+typedef struct { volatile LONG peak, left; } TlData;  // the most places in use, and the textures left out (written by the stub)
+static TlData *g_tl;                                 // NULL: the guard is not installed
+static unsigned g_tlMax = TL_MAX;                    // the limit in use
+static const char *g_tlState = "not checked";        // for the crash log
+// The stub, at the start of m, with its counters in the second page. At the jump: ecx = places in use, edi = the free-list
+// head (no free place). eax and r8 are set by the replaced instructions anyway; edi is only changed when the list is full.
+static int tl_make_stub(unsigned char *m, void *cont, void *exit, unsigned max) {
+    TlData *d = (TlData *)(m + 0x1000);
+    static const unsigned char stub[] = {
+        0x81,0xF9,0,0,0,0,              //  0 cmp ecx,max            (the 4 bytes at 2)
+        0x73,37,                        //  6 jae 45 (full)
+        0x8D,0x41,0x01,                 //  8 lea eax,[rcx+1]        (the two instructions the jump replaced)
+        0x41,0xB8,0xFF,0xFF,0,0,        // 11 mov r8d,0xFFFF
+        0x3B,0x05,0,0,0,0,              // 17 cmp eax,[rip+peak]
+        0x76,6,                         // 23 jbe 31
+        0x89,0x05,0,0,0,0,              // 25 mov [rip+peak],eax
+        0xFF,0x25,0,0,0,0,              // 31 jmp [rip+0] -> TL_CONT (the 8 bytes at 37)
+        0,0,0,0,0,0,0,0,
+        0xF0,0xFF,0x05,0,0,0,0,         // 45 lock inc dword [rip+left]
+        0x83,0xCF,0xFF,                 // 52 or edi,-1              so the function returns 0: "not added"
+        0xFF,0x25,0,0,0,0,              // 55 jmp [rip+0] -> TL_EXIT (the 8 bytes at 61; stub ends at 69)
+        0,0,0,0,0,0,0,0 };
+    memcpy(m, stub, sizeof stub);
+    memcpy(m + 2, &max, 4); memcpy(m + 37, &cont, 8); memcpy(m + 61, &exit, 8);
+    int ok = sg_rel(m + 19, m + 23, (void *)&d->peak) && sg_rel(m + 27, m + 31, (void *)&d->peak) && sg_rel(m + 48, m + 52, (void *)&d->left);
+    DWORD old;
+    ok = ok && VirtualProtect(m, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), m, 0x1000);
+    return ok;
+}
+#ifdef W3_CRASHTEST
+// Test builds: the real stub, called through a few bytes that stand in for the game's code around it. With room, both
+// replaced instructions must have run (count + 1 + 0xFFFF comes back); when full, 0 must come back and be counted.
+static void tl_stubtest(void) {
+    static const unsigned counts[] = { 0, 1, TL_MAX - 1, TL_MAX, TL_MAX + 1 };
+    static const unsigned char around[] = {
+        0x57, 0xBF,0xFF,0xFF,0,0, 0xE9,0,0,0,0,         //  0 push rdi / mov edi,0xFFFF / jmp stub
+        0x44,0x01,0xC0, 0x5F, 0xC3,                     // 11 room: add eax,r8d / pop rdi / ret
+        0x8D,0x47,0x01, 0x5F, 0xC3 };                   // 16 full: lea eax,[rdi+1] / pop rdi / ret (as the game's exit)
+    char fail[120] = "";
+    unsigned char *m = (unsigned char *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m) { memcpy(m + 128, around, sizeof around); sg_rel(m + 128 + 7, m + 128 + 11, m); }
+    if (!m || !tl_make_stub(m, m + 128 + 11, m + 128 + 16, TL_MAX)) lstrcpyA(fail, "the stub could not be made");
+    for (size_t i = 0; i < sizeof counts / sizeof counts[0] && !fail[0]; i++) {
+        TlData *d = (TlData *)(m + 0x1000);
+        LONG before = d->left;
+        unsigned c = counts[i], got = ((unsigned (*)(unsigned))(void *)(m + 128))(c);
+        int ok = c < TL_MAX ? (got == c + 1 + 0xFFFF && d->left == before && (unsigned)d->peak == c + 1)
+                            : (got == 0 && d->left == before + 1 && (unsigned)d->peak == TL_MAX);
+        if (!ok) snprintf(fail, sizeof fail, "%u places in use: returned %u, largest %ld, left out %ld", c, got, d->peak, d->left - before);
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
+    if (fail[0]) logf("texture list guard: stub test FAILED - %s", fail);
+    else logf("texture list guard: stub test passed (0, 1, %u, %u and %u places in use)", TL_MAX - 1, TL_MAX, TL_MAX + 1);
+}
+#endif
+static void tl_install(int wanted, unsigned testLimit) {     // testLimit: 0, or a lower limit (test builds only)
+    if (!g_base) { g_tlState = "not this program"; return; }
+#ifdef W3_CRASHTEST
+    tl_stubtest();
+#endif
+    if (!readable(g_base + TL_CODE, sizeof tl_code) || memcmp(g_base + TL_CODE, tl_code, sizeof tl_code)) {
+        g_tlState = "off (the game's code is not that of 5.0.17)";
+        logf("texture list guard: not installed - the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02)", TL_CODE);
+        return;
+    }
+    if (!wanted) { g_tlState = "off (GameBugGuard=0)"; logf("texture list guard: off (GameBugGuard=0 in W3CrashFix.ini)"); return; }
+    if (testLimit && testLimit < TL_MAX) { g_tlMax = testLimit; logf("TEST: TextureListTestLimit=%u in W3CrashFix.ini - the texture list counts as full at %u instead of %u", testLimit, testLimit, TL_MAX); }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g_tlState = "off (no memory near the game)"; logf("texture list guard: not installed - no memory within 2 GB of the game"); return; }
+    if (!tl_make_stub(m, g_base + TL_CONT, g_base + TL_EXIT, g_tlMax) || !sg_jump(g_base + TL_SITE, TL_CONT - TL_SITE, m)) {
+        g_tlState = "off (patching failed)";
+        logf("texture list guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", TL_SITE, (void *)m, GetLastError());
+        return;
+    }
+    g_tl = (TlData *)(m + 0x1000);
+    g_tlState = "on";
+    logf("texture list guard: on (experimental) - the game's texture list at witcher3.exe+0x%X stops at %u textures (stub at %p); textures left out are logged", TL_SITE, g_tlMax, (void *)m);
+}
+static void tl_watch(void) {                         // called by sg_watch: every 2 seconds and on the crash path
+    static LONG seenPeak, seenLeft; static DWORD at;
+    if (!g_tl) return;
+    LONG p = g_tl->peak, l = g_tl->left;
+    if (p / TL_STEP != seenPeak / TL_STEP) { logf("texture list guard: the game's texture list has grown to %ld of %u places", p, g_tlMax); seenPeak = p; }
+    if (l != seenLeft && (!seenLeft || GetTickCount() - at >= 60000)) {      // at most one line a minute: it can go on for long
+        logf("texture list guard: the game's texture list is full (%u); left out %ld time(s) since the last such line (%ld this session) - without the guard the game would have written past the end of the list%s. Black trees or bushes can come from this; fewer mods that add textures may help",
+             g_tlMax, l - seenLeft, l, g_tlMax < TL_MAX ? " (not really: this is the lower test limit)" : "");
+        if (!seenLeft) event_add("texture list full, the guard started leaving textures out");
+        seenLeft = l; at = GetTickCount();
+    }
+}
+// ---------------------------------------------------------------- object list guard (3.5.0, EXPERIMENTAL; Onno, 7 Dec 2026: "Yes, write it")
+// Found in a player's crash dump, a game without mods (crash at 5.0.17 +0x2686D7E). The game keeps a list of the objects
+// in the world around a position, with room for 102,400 (count at object+0x16500, 16 bytes each from +0x16510 up to
+// +0x1A6510, where a bit map "is in the list" begins). Each update (+0x2686830) first adds the newly wanted objects and only
+// then removes the old ones, so for a moment the list holds both. It checks the limit after adding, and only for
+// a developer with a debugger. In that dump the list held 42 too many: the game read the bit map as an entry and crashed.
+// The guard sits in the adding loop (+0x2686AD0), before the object is made and before its bit is set. With the list full
+// it goes where the loop goes for objects it skips (+0x2686B12). Nothing is marked as added, so a later update, after
+// the old objects are gone, can still add it. Seen in the game (7 Dec 2026, test limit 12,000): no crash, nothing visibly missing. Only on the tested 5.0.17 code;
+// same setting as the game bug guard. Test builds: ObjectListTestLimit=N in W3CrashFix.ini sets a lower limit (objects can
+// then be missing for good, the ground maybe too: test with a save that does not matter), and the stub is tested at every start.
+#define OL_CODE   0x2686AA0u                         // the checked code: the adding loop and the start of the late check
+#define OL_SITE   0x2686AD0u                         // mov rcx,[rdi+0x68] / mov edx,r12d (7 bytes): the object is about to be made
+#define OL_CONT   0x2686AD7u                         // after those two instructions
+#define OL_SKIP   0x2686B12u                         // the loop's next object
+#define OL_MAX    0x19000u                           // the list's room: (0x1A6510 - 0x16510) / 16
+#ifdef W3_CRASHTEST
+#define OL_STEP   1024
+#else
+#define OL_STEP   16384
+#endif
+static const unsigned char ol_code[] = {             // +0x2686AA0 .. +0x2686B23
+    0x48,0x8b,0x44,0x24,0x70,0x4d,0x8b,0xf5,0x41,0x8b,0xcf,0x44,0x8b,0x24,0xc8,0x41,
+    0x8b,0xdc,0x41,0x8b,0xcc,0x48,0xc1,0xeb,0x06,0x49,0xd3,0xee,0x4c,0x85,0xb4,0xdf,
+    0x10,0x65,0x1a,0x00,0x75,0x4c,0x4c,0x85,0xb4,0xdf,0x20,0x0f,0x00,0x00,0x74,0x42,
+    0x48,0x8b,0x4f,0x68,0x41,0x8b,0xd4,0xe8,0x04,0x4c,0x02,0x00,0x4c,0x09,0xb4,0xdf,
+    0x10,0x65,0x1a,0x00,0x48,0x89,0x44,0x24,0x38,0x8b,0x87,0x00,0x65,0x01,0x00,0x48,
+    0x05,0x51,0x16,0x00,0x00,0x44,0x89,0x64,0x24,0x30,0xc5,0xf8,0x10,0x44,0x24,0x30,
+    0x48,0x03,0xc0,0xc5,0xf8,0x11,0x04,0xc7,0xff,0x87,0x00,0x65,0x01,0x00,0x8b,0x54,
+    0x24,0x78,0x41,0xff,0xc7,0x44,0x3b,0xfa,0x72,0x86,0x45,0x33,0xe4,0x48,0x8d,0x87,
+    0x00,0x65,0x01,0x00 };
+static TlData *g_ol;                                 // NULL: the guard is not installed
+static unsigned g_olMax = OL_MAX;                    // the limit in use
+static const char *g_olState = "not checked";        // for the crash log
+static unsigned long long g_olSkips;                 // all skips this session (the stub's own counter is 32 bits and can run over)
+// The stub, at the start of m, with its counters in the second page. At the jump: rdi = the list's object, r12d = the id.
+// rax and rcx are free there; edx (the number of wanted objects) must stay as it is when the object is skipped.
+static int ol_make_stub(unsigned char *m, void *cont, void *skip, unsigned max) {
+    TlData *d = (TlData *)(m + 0x1000);
+    static const unsigned char stub[] = {
+        0x8B,0x87,0x00,0x65,0x01,0x00,  //  0 mov eax,[rdi+0x16500]  the count
+        0x3D,0,0,0,0,                   //  6 cmp eax,max            (the 4 bytes at 7)
+        0x73,37,                        // 11 jae 50 (full)
+        0xFF,0xC0,                      // 13 inc eax
+        0x3B,0x05,0,0,0,0,              // 15 cmp eax,[rip+peak]
+        0x76,6,                         // 21 jbe 29
+        0x89,0x05,0,0,0,0,              // 23 mov [rip+peak],eax
+        0x48,0x8B,0x4F,0x68,            // 29 mov rcx,[rdi+0x68]     (the two instructions the jump replaced)
+        0x41,0x8B,0xD4,                 // 33 mov edx,r12d
+        0xFF,0x25,0,0,0,0,              // 36 jmp [rip+0] -> OL_CONT (the 8 bytes at 42)
+        0,0,0,0,0,0,0,0,
+        0xF0,0xFF,0x05,0,0,0,0,         // 50 lock inc dword [rip+left]
+        0xFF,0x25,0,0,0,0,              // 57 jmp [rip+0] -> OL_SKIP (the 8 bytes at 63; stub ends at 71)
+        0,0,0,0,0,0,0,0 };
+    memcpy(m, stub, sizeof stub);
+    memcpy(m + 7, &max, 4); memcpy(m + 42, &cont, 8); memcpy(m + 63, &skip, 8);
+    int ok = sg_rel(m + 17, m + 21, (void *)&d->peak) && sg_rel(m + 25, m + 29, (void *)&d->peak) && sg_rel(m + 53, m + 57, (void *)&d->left);
+    DWORD old;
+    ok = ok && VirtualProtect(m, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), m, 0x1000);
+    return ok;
+}
+#ifdef W3_CRASHTEST
+// Test builds: the real stub, called through a few bytes that stand in for the game's loop, on a made-up list object. With
+// room, both replaced instructions must have run ([object+0x68] + id comes back); when full, edx must come back untouched.
+static void ol_stubtest(void) {
+    static const unsigned counts[] = { 0, 1, OL_MAX - 1, OL_MAX, OL_MAX + 1 };
+    static const unsigned char around[] = {
+        0x57, 0x41,0x54, 0x48,0x8B,0xF9, 0x44,0x8B,0xE2,    //  0 push rdi / push r12 / mov rdi,rcx / mov r12d,edx
+        0xBA,0x77,0x07,0,0, 0xE9,0,0,0,0,                   //  9 mov edx,0x777 / jmp stub
+        0x48,0x8D,0x04,0x11, 0x41,0x5C, 0x5F, 0xC3,         // 19 room: lea rax,[rcx+rdx] / pop r12 / pop rdi / ret
+        0x8B,0xC2, 0x41,0x5C, 0x5F, 0xC3 };                 // 27 full: mov eax,edx / pop r12 / pop rdi / ret
+    static ULONG_PTR obj[0x16510 / sizeof(ULONG_PTR)];
+    char fail[120] = "";
+    unsigned char *m = (unsigned char *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m) { memcpy(m + 128, around, sizeof around); sg_rel(m + 128 + 15, m + 128 + 19, m); }
+    if (!m || !ol_make_stub(m, m + 128 + 19, m + 128 + 27, OL_MAX)) lstrcpyA(fail, "the stub could not be made");
+    obj[0x68 / sizeof obj[0]] = 0x100000;
+    for (size_t i = 0; i < sizeof counts / sizeof counts[0] && !fail[0]; i++) {
+        TlData *d = (TlData *)(m + 0x1000);
+        LONG before = d->left;
+        unsigned c = counts[i];
+        obj[0x16500 / sizeof obj[0]] = c;
+        ULONG_PTR got = ((ULONG_PTR (*)(void *, unsigned))(void *)(m + 128))(obj, 5);
+        int ok = c < OL_MAX ? (got == 0x100005 && d->left == before && (unsigned)d->peak == c + 1)
+                            : (got == 0x777 && d->left == before + 1 && (unsigned)d->peak == OL_MAX);
+        if (!ok || obj[0x16500 / sizeof obj[0]] != c) snprintf(fail, sizeof fail, "%u objects in the list: returned 0x%llX, largest %ld, left out %ld", c, (unsigned long long)got, d->peak, d->left - before);
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
+    if (fail[0]) logf("object list guard: stub test FAILED - %s", fail);
+    else logf("object list guard: stub test passed (0, 1, %u, %u and %u objects in the list)", OL_MAX - 1, OL_MAX, OL_MAX + 1);
+}
+#endif
+static void ol_install(int wanted, unsigned testLimit) {     // testLimit: 0, or a lower limit (test builds only)
+    if (!g_base) { g_olState = "not this program"; return; }
+#ifdef W3_CRASHTEST
+    ol_stubtest();
+#endif
+    if (!readable(g_base + OL_CODE, sizeof ol_code) || memcmp(g_base + OL_CODE, ol_code, sizeof ol_code)) {
+        g_olState = "off (the game's code is not that of 5.0.17)";
+        logf("object list guard: not installed - the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02)", OL_CODE);
+        return;
+    }
+    if (!wanted) { g_olState = "off (GameBugGuard=0)"; logf("object list guard: off (GameBugGuard=0 in W3CrashFix.ini)"); return; }
+    if (testLimit && testLimit < OL_MAX) { g_olMax = testLimit; logf("TEST: ObjectListTestLimit=%u in W3CrashFix.ini - the object list counts as full at %u instead of %u", testLimit, testLimit, OL_MAX); }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g_olState = "off (no memory near the game)"; logf("object list guard: not installed - no memory within 2 GB of the game"); return; }
+    if (!ol_make_stub(m, g_base + OL_CONT, g_base + OL_SKIP, g_olMax) || !sg_jump(g_base + OL_SITE, OL_CONT - OL_SITE, m)) {
+        g_olState = "off (patching failed)";
+        logf("object list guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", OL_SITE, (void *)m, GetLastError());
+        return;
+    }
+    g_ol = (TlData *)(m + 0x1000);
+    g_olState = "on";
+    logf("object list guard: on (experimental) - the game's list of world objects at witcher3.exe+0x%X stops at %u objects (stub at %p); objects left out are logged", OL_SITE, g_olMax, (void *)m);
+}
+static void ol_watch(void) {                         // called by sg_watch: every 2 seconds and on the crash path
+    static LONG seenPeak, last; static unsigned long long seenSkips; static DWORD at;
+    if (!g_ol) return;
+    LONG p = g_ol->peak, l = g_ol->left;
+    g_olSkips += (ULONG)l - (ULONG)last; last = l;   // right across an overflow too: seen every 2 s, and the test made 77 million a minute
+    if (p / OL_STEP != seenPeak / OL_STEP) { logf("object list guard: the game's list of world objects has grown to %ld of %u places", p, g_olMax); seenPeak = p; }
+    if (g_olSkips != seenSkips && (!seenSkips || GetTickCount() - at >= 60000)) {      // at most one line a minute
+        logf("object list guard: the game's list of world objects is full (%u); skipped %llu time(s) since the last such line (%llu this session; the game tries the same objects again at every update, so this is not a number of objects) - without the guard the game would have written past the end of the list%s",
+             g_olMax, g_olSkips - seenSkips, g_olSkips, g_olMax < OL_MAX ? " (not really: this is the lower test limit)" : "");
+        if (!seenSkips) event_add("list of world objects full, the guard started skipping objects");
+        seenSkips = g_olSkips; at = GetTickCount();
+    }
+}
 // Called every 2 seconds (watch_events) and on the crash path: one line per function that skipped since the last look.
 static void sg_watch(void) {
     static LONG seenA, seenB;
+    tl_watch(); ol_watch();
     if (!g_sg) return;
     // The guard's own jumps still in place? Another mod or add-on that hooks A or B after W3CrashFix replaces them
     // (see g_sgHookedFirst). Logged once; the guard may then not be called any more, or called by that mod's code.
@@ -901,11 +1156,22 @@ static void sg_watch(void) {
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.4.0-5.0.17"
+#define W3CF_VERSION "3.5.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
 static volatile LONG g_crashed, g_noticed;
+// The processor error retry (3.5.0, experimental; Onno, 5 Dec 2026: "a guard against this crash? possible?" - "if
+// there's a risk, it should obviously be off by default and the user should know ... the ini should have the info as
+// well as the readme" - "another entry in the ini for this, don't put it under the gamebugguard"). Known crash 2 is an
+// execute fault at an address that is not where the processor was, on ordinary game code; the instruction pointer
+// Windows hands over is still the right one. With CpuErrorRetry=1 the first notice (crash_notice) answers "carry on at
+// the same instruction" instead of letting the game crash, at most W3CF_CPU_RETRY_MAX times per session, each one
+// logged. It prevents nothing: the cause (processor, its settings, or a program outside the game) stays, which is the
+// risk the ini note and the README spell out. Off by default; nothing asks the user to switch it on.
+#define W3CF_CPU_RETRY_MAX 3
+static int g_cpuRetry;                               // CpuErrorRetry=1 in W3CrashFix.ini
+static volatile LONG g_cpuRetries;                   // retries answered this session
 static char g_crSum[12288 + 65536], g_crEsc[6144], g_crBuf[65536];   // the summary holds the call stack (g_crStack)
 
 static const char *exc_name(DWORD c) {
@@ -987,6 +1253,15 @@ static char g_crStack[65536], g_crFiles[1024];
 static char g_crOthers[320];
 static int g_crOurs;            // W3CrashFix's own code is at the crash address or anywhere in the call stack (see the verdict)
 static DWORD64 g_crFrames[16]; static int g_crNFrames;   // the first addresses as numbers, for the verdict (it needs 4)
+// 3.5.0: is the first call-stack entry (the crash address) inside W3PtSlotFix.asi, under any name prefix such as
+// "00_W3PtSlotFix.asi+0x1418"? See "a crash INSIDE W3PtSlotFix.asi" at the verdict.
+static int crash_in_ptslot(void) {
+    const char *end = strstr(g_crStack, " < ");
+    size_t len = end ? (size_t)(end - g_crStack) : strlen(g_crStack);
+    for (size_t i = 0; i + 16 <= len; i++)
+        if (!_strnicmp(g_crStack + i, "W3PtSlotFix.asi+", 16)) return 1;
+    return 0;
+}
 
 // Add-on hints (3.1.0): when a known file version shows up in a call stack, the verdict says so and points the player
 // to the add-on's author. The table exists so the report is more useful than a general "ask the author" sentence.
@@ -1017,6 +1292,16 @@ static void mod_version(HMODULE m, char *out, int sz) {
         return;
     }
 }
+// The graphics driver's own file at the crash address (3.5.0; Onno, 7 Dec 2026: "Yes, write both"). A player's game crashed
+// 6 seconds after its start inside AMD's amdxc64.dll, and the verdict called it an unknown crash without a word about the
+// driver. Filled by fmt_stack as "file version", only for a file in the Windows folder (drivers are in its DriverStore): a
+// file with such a name in the game folder was put there by the player and counts as an add-on.
+static char g_crDriver[160];
+static int gfx_driver_file(const char *file) {
+    static const char *const start[] = { "nvwgf2", "nvgpucomp", "nvd3d", "nvldumd", "nvrtum", "nvppe", "amdxc", "amdxx", "atidxx", "igd10", "igd12", "igc64" };
+    for (size_t i = 0; i < sizeof start / sizeof start[0]; i++) if (!_strnicmp(file, start[i], strlen(start[i]))) return 1;
+    return 0;
+}
 static void fmt_stack(const CONTEXT *start) {
     CONTEXT c = *start;
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
@@ -1025,7 +1310,7 @@ static void fmt_stack(const CONTEXT *start) {
     HMODULE files[24]; int nfiles = 0;
     HMODULE self = NULL;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)(void *)fmt_stack, &self);
-    g_crStack[0] = 0; g_crFiles[0] = 0; g_crOthers[0] = 0;
+    g_crStack[0] = 0; g_crFiles[0] = 0; g_crOthers[0] = 0; g_crDriver[0] = 0;
     g_crNFrames = 0; g_crOurs = 0;
     int on = 0;
     char win[MAX_PATH]; UINT wl = GetWindowsDirectoryA(win, sizeof win);
@@ -1054,6 +1339,11 @@ static void fmt_stack(const CONTEXT *start) {
                 if (fn < (int)sizeof g_crFiles - 100)
                     fn += snprintf(g_crFiles + fn, sizeof g_crFiles - fn, "%s%s %s", nfiles > 1 ? ", " : "", file, ver[0] ? ver : "(no version)");
                 int windows = wl && pl > wl && !_strnicmp(path, win, wl) && (path[wl] == '\\' || path[wl] == '/');
+#ifdef W3_CRASHTEST
+                // Test hook for build.ps1: W3CF_TEST_DRIVER=1 lets a driver's file name count as being in the Windows folder.
+                if (gfx_driver_file(file) && GetEnvironmentVariableA("W3CF_TEST_DRIVER", NULL, 0)) windows = 1;
+#endif
+                if (i == 0 && windows && gfx_driver_file(file)) snprintf(g_crDriver, sizeof g_crDriver, "%.100s %s", file, ver[0] ? ver : "(no version)");
                 int ddi = 0;                                                     // the game's own store file in bin\ddi
                 for (const char *q = path; *q && !ddi; q++) ddi = !_strnicmp(q, "\\bin\\ddi\\", 9);
                 if (m != self && m != (HMODULE)g_base && !windows && !ddi && !game_own(file) && on < (int)sizeof g_crOthers - 80)
@@ -1082,9 +1372,12 @@ static void fmt_stack(const CONTEXT *start) {
 //                              (since 2.0.0; on by default since 2.3.0; no measurable frame-rate
 //                              cost in Onno's test; see "GPU state")
 //   DefaultsSet=3              which defaults this file has been given (see load_settings); not a setting for users
-//   GameBugGuard=1             0 = the game bug guard is not installed (3.2.0; see "game bug guard")
+//   GameBugGuard=1             0 = the game bug guard is not installed (3.2.0; see "game bug guard"), and neither are the
+//                              texture list guard and the object list guard (3.5.0; see there)
 //   CrashDump=0                1 = a crash also writes W3CrashFix.crash.dmp, a Windows minidump (since 2.0.0; off by
 //                              default because it can hold bits of the game's memory; see "crash dump")
+//   CpuErrorRetry=0            1 = the processor error (known crash 2) is retried instead of crashing the game
+//                              (3.5.0, experimental, off by default because of its risk; see "processor error retry")
 // Files of earlier versions are taken over once and then removed, so nobody is asked again because of this change:
 // W3CrashFix.accepted (1.5.0), W3CrashFix.noreport (an empty file users could make), W3CrashFix.id (test builds).
 static wchar_t g_ini[MAX_PATH];
@@ -1155,6 +1448,8 @@ static void load_settings(void) {
     g_dredWanted = strcmp(v, "1") == 0;
     ini_get(L"CrashDump", v, sizeof v);
     g_dumpWanted = strcmp(v, "1") == 0;
+    ini_get(L"CpuErrorRetry", v, sizeof v);
+    g_cpuRetry = strcmp(v, "1") == 0;                    // off unless it is exactly 1 (see "processor error retry")
 #ifdef W3_CRASHTEST
     ini_get(L"UnknownCrashTest", v, sizeof v);
     g_unknownTest = strcmp(v, "1") == 0;
@@ -1359,6 +1654,9 @@ static void ini_shorten_notes(void) {
         // 3.0.0: off by default again, so the 2.3.0 note ("... 1 = on (default) ...") goes the same way. It began with
         // "; GpuCrashDetails: after a"; the current one begins with "; GpuCrashDetails: extra".
         if (!inNote && !strncmp(line, "; GpuCrashDetails: after a", 26)) inNote = 1;
+        // 3.5.0 (pre-release check, 7 Dec 2026): the setting switches three guards now; the 3.2.0 to 3.4.0 note names one
+        // bug ("; GameBugGuard: 1 = W3CrashFix stops a known ..."). It goes the same way, so players who update see it too.
+        if (!inNote && !strncmp(line, "; GameBugGuard: 1 = W3CrashFix stops a known", 44)) inNote = 1;
         if (inNote && strncmp(line, g_idNoticePrefix, sizeof g_idNoticePrefix - 1)) { dropped++; line += len; continue; }
         memcpy(out + o, line, len); o += len;
         line += len;
@@ -1447,9 +1745,34 @@ static void ini_note_settings(void) {
           "; game's memory, such as file paths with your Windows user name.\r\n"
           "; You choose whether to send it. Takes effect at the next game start.\r\n" },
         { "GameBugGuard",
-          "; GameBugGuard: 1 = W3CrashFix stops a known game bug that can crash\r\n"
-          "; the game right after loading (default). Each time it does, a line\r\n"
-          "; goes into W3CrashFix.activity.log. 0 = off: the game is not touched.\r\n"
+          "; GameBugGuard: 1 = W3CrashFix stops three known game bugs that can\r\n"
+          "; crash the game (default). 0 = off: the game's code is not touched.\r\n"
+          "; W3CrashFix.activity.log says whether the guards are on, and when they\r\n"
+          "; step in.\r\n"
+          "; One bug crashes the game right after loading. On the tested game\r\n"
+          "; version its guard also skips slot numbers far too large for the game\r\n"
+          "; (experimental). If another mod has already changed the same game\r\n"
+          "; code, this guard stays off, even with 1: the log says so.\r\n"
+          "; The other two (experimental, tested game version only): the game can\r\n"
+          "; overfill its list of textures (seen with very many mods) and its list\r\n"
+          "; of objects in the world (seen without mods). What does not fit is\r\n"
+          "; left out; left-out textures can show as black trees or bushes.\r\n"
+          "; Takes effect at the next game start.\r\n" },
+        { "CpuErrorRetry",
+          "; CpuErrorRetry: experimental. 0 = off (default). 1 = when the processor\r\n"
+          "; reports an error that the game's code cannot cause (the \"processor\r\n"
+          "; error\" crash), W3CrashFix lets the game carry on instead of crashing,\r\n"
+          "; at most 3 times per game session, and writes a line in\r\n"
+          "; W3CrashFix.activity.log each time.\r\n"
+          "; RISK, read this before you set it to 1: this error points to the\r\n"
+          "; processor or its settings (an overclock, an undervolt, memory speed,\r\n"
+          "; heat) or to a program outside the game. With 1 the game goes on after\r\n"
+          "; an error that normally stops it, and the cause stays. A processor that\r\n"
+          "; makes this error can make other errors that nobody notices, in the\r\n"
+          "; game and in other programs, save games included. You use it at your\r\n"
+          "; own risk. Look for the cause first: the README has tips.\r\n"
+          "; Tested with a simulated error only: we know this crash from\r\n"
+          "; players' crash reports, never had it ourselves.\r\n"
           "; Takes effect at the next game start.\r\n" },
         { "OpenReportPage",
           "; OpenReportPage: 1 = after a crash the report page and a small folder\r\n"
@@ -1952,6 +2275,11 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     sg_watch();                                          // a skip in the last 2 s is logged before the lines below
     if (g_sg) logf("[CRASH] game bug guard: %s, skipped %ld + %ld time(s) this session", g_sgState, g_sg->cntA, g_sg->cntB);
     else logf("[CRASH] game bug guard: %s", g_sgState);
+    if (g_tl) logf("[CRASH] texture list guard: %s, largest %ld of %u places, left out %ld time(s) this session", g_tlState, g_tl->peak, g_tlMax, g_tl->left);
+    else logf("[CRASH] texture list guard: %s", g_tlState);
+    if (g_ol) logf("[CRASH] object list guard: %s, largest %ld of %u places, skipped %llu time(s) this session (the same objects can count many times)", g_olState, g_ol->peak, g_olMax, g_olSkips);
+    else logf("[CRASH] object list guard: %s", g_olState);
+    if (g_cpuRetry) { LONG r = g_cpuRetries; logf("[CRASH] processor error retry: on (CpuErrorRetry=1), retried %ld time(s) this session", (long)(r > W3CF_CPU_RETRY_MAX ? W3CF_CPU_RETRY_MAX : r)); }
 
     long long rva = g_base ? (long long)((unsigned char *)er->ExceptionAddress - g_base) : -1;
     // Known crash 0: the graphics card dropped out. Known crash 1 (3.2.0): the game bug of the game bug guard,
@@ -1987,7 +2315,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     //    "Modded" here: at least one in-game mod, or more than one DLL/ASI file besides the game's own and this mod
     //    (one such file is usually just the ASI loader this mod itself needs).
     //  - on a game older than patch 5.02: that the game should be updated first.
-    static char verdictBuf[2200], others[1100];   // others: up to 320 for the files + the known-crash-1 advice
+    static char verdictBuf[3000], others[1100], drv[600];   // others: up to 320 for the files + the known-crash-1 advice
     others[0] = 0;
     int nOtherFiles = atoi(g_otherFiles);                        // "N: file, file" or "none (...)" / "not read yet" -> 0
 #ifdef W3_CRASHTEST
@@ -2007,8 +2335,11 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     // Known crash 1 with an add-on in the call stack (3.4.0; Onno, 4 Dec 2026: "if W3PtSlotFix.asi is in the
     // call stack it should be named. Not necessarily as a culprit, but it doesn't guard against this crash and our game
     // bug guard is the one to try next"): the file is named, not blamed, since the crash is a bug in the game itself.
-    // W3PtSlotFix.asi (seen in a player's report, 4 Dec 2026, right between the game and function B) seems to be meant for
-    // this same bug; the advice depends on what the guard was doing.
+    // W3PtSlotFix.asi (seen in a player's report, 4 Dec 2026, right between the game and function B). 3.5.0 correction
+    // (6 Dec 2026, its Nexus page, mod 14641 by oscarface): it is NOT meant for this bug. It fixes a violet glow on some
+    // clothing under path tracing, by wrapping one entry of the game's ray-tracing function table (the texture bind),
+    // which is the game's way into function B. 3.4.0 said "seems to be meant to prevent this same game bug": wrong.
+    // The advice depends on what the guard was doing.
     if (g_crOthers[0] && ki == 1) {
         int n = snprintf(others, sizeof others, " Also in the call stack: %s, which %s not part of the game or Windows (a mod, script extender, "
                  "overlay or other add-on). %s named here, not blamed: this crash is a known bug in the game itself.", g_crOthers,
@@ -2017,7 +2348,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         for (const char *p = g_crOthers; *p && !slot; p++) slot = !_strnicmp(p, "W3PtSlotFix.asi", 15);
         const char *who = slot ? "W3PtSlotFix.asi" : "another mod or add-on";
         if (slot && n < (int)sizeof others)
-            n += snprintf(others + n, sizeof others - n, " W3PtSlotFix.asi seems to be meant to prevent this same game bug, but it did not prevent this crash.");
+            n += snprintf(others + n, sizeof others - n, " W3PtSlotFix.asi fixes a different path tracing bug (a violet glow on some clothing), but it sits on the game's way into the same game function.");
         if (n < (int)sizeof others) {
             if (g_sgChanged[0] || g_sgHookedFirst)
                 snprintf(others + n, sizeof others - n, " W3CrashFix's game bug guard could not do its work: %s changed the same game function "
@@ -2025,7 +2356,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
                          who, slot ? "W3PtSlotFix.asi" : "that mod");
             else if (!strncmp(g_sgState, "off (GameBugGuard=0)", 20))
                 snprintf(others + n, sizeof others - n, " W3CrashFix's game bug guard was off (GameBugGuard=0 in W3CrashFix.ini): turning it on "
-                         "(GameBugGuard=1) is the next thing to try%s.", slot ? ", best without W3PtSlotFix.asi, since both seem to change the same game function" : "");
+                         "(GameBugGuard=1) is the next thing to try%s.", slot ? ", if it happens again also without W3PtSlotFix.asi for a test, since it sits on the way into the same game function" : "");
         }
     } else if (g_crOthers[0] && ki == 2)
         // 3.4.0 (pre-release check, 5 Dec 2026): known crash 2 points to the processor, so an add-on in the stack is
@@ -2033,6 +2364,18 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         snprintf(others, sizeof others, " Also in the call stack: %s, which %s not part of the game or Windows (a mod, script extender, "
                  "overlay or other add-on). %s named here, not blamed: see the known crash below.", g_crOthers,
                  strchr(g_crOthers, ',') ? "are" : "is", strchr(g_crOthers, ',') ? "They are" : "It is");
+    // A crash INSIDE W3PtSlotFix.asi (3.5.0; Onno, 5 Dec 2026: "yes, add it"). A player's second report had the guard on
+    // and W3PtSlotFix.asi renamed 00_W3PtSlotFix.asi; it crashed at 00_W3PtSlotFix.asi+0x1418 reading object + slot *
+    // 0x1C0 with a slot of 1,051,837,434: most likely the guard's game bug, read by W3PtSlotFix.asi in the caller before
+    // functions A/B (where the guard works) were reached. Matched on the first call-stack entry, any name prefix.
+    else if (g_crOthers[0] && code == EXCEPTION_ACCESS_VIOLATION && crash_in_ptslot())
+        snprintf(others, sizeof others, " Also in the call stack: %s, which %s not part of the game or Windows (a mod, script extender, "
+                 "overlay or other add-on). The crash happened inside W3PtSlotFix.asi itself. That file fixes a different path tracing "
+                 "bug (a violet glow on some clothing), but it checks the game's data on the way into the game function that "
+                 "W3CrashFix's game bug guard protects. This crash probably comes from the guard's game bug: W3PtSlotFix.asi read "
+                 "the broken data before the guard could skip it. Try without W3PtSlotFix.asi (you lose its violet glow fix while you "
+                 "test), with W3CrashFix's game bug guard on (GameBugGuard=1, the default).",
+                 g_crOthers, strchr(g_crOthers, ',') ? "are" : "is");
     else if (g_crOthers[0])
         snprintf(others, sizeof others, " Also in the call stack: %s, which %s not part of the game or Windows (a mod, script extender, "
                  "overlay or other add-on). This crash is most likely caused by another mod or add-on, not by the game itself: "
@@ -2042,13 +2385,21 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         snprintf(others, sizeof others, " This game runs %d in-game mod(s) and %d other DLL or ASI file(s), so another mod or add-on is a likely "
                  "cause. W3CrashFix cannot tell which one. Does the crash also happen without them? If not, the authors of those mods are the ones to ask.",
                  g_modsFound, nOtherFiles);
+    // A crash inside the graphics driver's file (3.5.0, see g_crDriver). Where it crashed is certain, why is not: a driver
+    // also crashes on bad data from the game or a mod, so this names no culprit. It stands next to the sentences above and
+    // does not change whether the crash counts as unknown. Not with a known crash, which has its own explanation.
+    drv[0] = 0;
+    if (g_crDriver[0] && ki < 0)
+        snprintf(drv, sizeof drv, " The crash happened inside the graphics driver (%s), not in the game's own code. The cause can be the "
+                 "driver itself, or something the game or a mod asked it to do. What may help: update the graphics driver, or, if the "
+                 "crashes began after a driver update, go back to the version before it. Remove any overclock or undervolt of the graphics card.", g_crDriver);
     int stackKnown = ep->ContextRecord && strcmp(g_crStack, "not available");
-    snprintf(verdictBuf, sizeof verdictBuf, "%s%s%s",
+    snprintf(verdictBuf, sizeof verdictBuf, "%s%s%s%s",
              g_crOurs ? "W3CrashFix's own code is in the call stack of this crash, so it may be involved: please send this crash log."
              : stackKnown ? "There is no sign that W3CrashFix caused it: its own code is not at the crash address or in the call stack. "
                             "W3CrashFix only noticed the crash and saved this report."
              : "W3CrashFix only noticed the crash and saved this report.",
-             others,
+             others, drv,
              g_oldGame ? " This game is older than patch 5.02. That patch fixes a crash in the game itself (the descriptor heap leak), "
                          "so please update the game first: we only look at crash reports from game version 5.02 or newer. "
                          "This report is still yours to use; only sending it to us is of no use: it is deleted without being analysed." : "");
@@ -2148,7 +2499,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         // 3.4.0 (Onno, 4 Dec 2026: "Yes, add it"): the processor error, see cpuOdd above. Explained, with what
         // may help; the log is asked for to see how often it happens.
         { "The processor reported an error that the game's code at the crash address cannot cause: Windows says the "
-          "processor tried to run code at another address than the one it was at. This has been seen on several PCs, on "
+          "processor tried to run code at another address than the one it was at. Players' crash reports showed this on several PCs, on "
           "games with and without mods, in a part of the game that does heavy calculations every frame. It points to the "
           "processor (an overclock, an undervolt, memory settings or heat) or to a program outside the game, not to a mod.",
           { "Remove any overclock or undervolt of the processor, and try once with the memory at its standard speed (XMP or EXPO off).",
@@ -2174,13 +2525,29 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     const char *gpuTip = ki != 0 ? NULL
         : g_dredOn ? "The \"GPU state\" line of the crash log says why Windows stopped the graphics card and which work it had not finished."
         : "The \"GPU state\" line of the crash log says why Windows stopped the graphics card.";
-    static char knownLine[1024];
+    // Known crash 2 and the processor error retry (3.5.0; Onno, 5 Dec 2026: "add the tip to the report page too"):
+    // the report names the experimental setting, off by default, with its risk in the same sentence; it never asks
+    // to switch it on. With the retry on, it says how often it stepped in before this crash.
+    static char retryTip[400];
+    retryTip[0] = 0;
+    if (ki == 2) {
+        LONG rn = g_cpuRetries; if (rn > W3CF_CPU_RETRY_MAX) rn = W3CF_CPU_RETRY_MAX;
+        if (!g_cpuRetry)
+            snprintf(retryTip, sizeof retryTip, "Experimental, off by default: with CpuErrorRetry=1 in W3CrashFix.ini, W3CrashFix lets the game carry on after this "
+                     "error instead of crashing, at most %d times per game session. It does not remove the cause and it has a risk: read the note above "
+                     "that setting first.", W3CF_CPU_RETRY_MAX);
+        else
+            snprintf(retryTip, sizeof retryTip, "The experimental retry was on (CpuErrorRetry=1 in W3CrashFix.ini): it let the game carry on %ld time(s) "
+                     "this session before this crash. The cause is still there.", (long)rn);
+    }
+    static char knownLine[1536];
     knownLine[0] = 0;
     if (ki >= 0) {
         int n = snprintf(knownLine, sizeof knownLine, "Known crash: %s%s", known_crashes[ki].what, kTips[0] ? " Things that may help:" : "");
         for (int t = 0; t < 4 && kTips[t] && n < (int)sizeof knownLine - 160; t++)
             n += snprintf(knownLine + n, sizeof knownLine - n, " %s", kTips[t]);
         if (gpuTip && n < (int)sizeof knownLine - 160) n += snprintf(knownLine + n, sizeof knownLine - n, " %s", gpuTip);
+        if (retryTip[0] && n < (int)sizeof knownLine - 420) n += snprintf(knownLine + n, sizeof knownLine - n, " %s", retryTip);
         snprintf(knownLine + n, sizeof knownLine - n, "\r\n");
         logf("[CRASH] %.*s", n, knownLine);
     }
@@ -2300,7 +2667,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     // The page shows only the verdict (Onno, 17 Nov 2026: "the less clutter the better");
     // the full summary stays at the top of the crash log, which is what gets sent.
     {
-        char page[2400];
+        static char page[3200];                  // verdictBuf (3000) and the test line
         snprintf(page, sizeof page, "Verdict: %s\r\n%s", verdict, test);
         html_esc(page, g_crEsc, sizeof g_crEsc); put(f, g_crEsc);
     }
@@ -2314,6 +2681,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
             put(f, "</ul>");
         } else put(f, "<br>");
         if (gpuTip) { html_esc(gpuTip, e, sizeof e); put(f, e); }
+        if (retryTip[0]) { html_esc(retryTip, e, sizeof e); put(f, e); }
         put(f, "</div><pre hidden>");   // keeps the "</pre>" below balanced
     }
     // Unknown crash (3.1.0; Onno, 30 Nov 2026: "are users encouraged enough to upload their logs and/or dumps when they
@@ -2387,8 +2755,8 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
            "without mods, from the same PC are especially helpful; the log shows by itself which mods were there.</p>"
            "<p>Thanks for sending your crash log. It shows which crashes players run into.</p>"
            "<p class=\"s\">What is sent: only the file you pick, and the name you type on the upload page. The file holds a summary "
-           "and the mod's log of the crashed session: technical data, which can include the folder the game is installed in "
-           "and the folder names of your in-game mods. "
+           "and the mod's log of the crashed session: technical data, which can include the folder the game is installed in, "
+           "the folder names of your in-game mods and the file names of other DLL and ASI mods in the game folder. "
            "Only the mod's author can see uploaded files. The &quot;Report id&quot; in the file is a random number made on your PC, so that several "
            "reports from the same machine/installation can be recognised. W3CrashFix puts nothing about you in it; remove the <code>ReportId</code> line from "
            "<code>W3CrashFix.ini</code> (next to the mod, in the game's <code>bin\\x64_dx12</code> folder) to get a new one.</p>"
@@ -2449,6 +2817,30 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
 // five per session): if the game's crash reporter ends the process itself, this line is what remains.
 static LONG CALLBACK crash_notice(EXCEPTION_POINTERS *ep) {
     DWORD c = ep->ExceptionRecord->ExceptionCode;
+    // The processor error retry (see there): the same test as known crash 2 in crash_report, plus one more: the
+    // instruction pointer in the context must be the crash address, so "carry on" means "run that instruction again".
+    if (g_cpuRetry && c == EXCEPTION_ACCESS_VIOLATION && g_base && !g_crashed) {
+        EXCEPTION_RECORD *er = ep->ExceptionRecord;
+        ULONG_PTR ad = (ULONG_PTR)er->ExceptionAddress;
+        ULONG_PTR size = ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->OptionalHeader.SizeOfImage;
+        int odd = er->NumberParameters >= 2 && er->ExceptionInformation[0] == 8 && er->ExceptionInformation[1] != ad
+               && ad >= (ULONG_PTR)g_base && ad - (ULONG_PTR)g_base < size
+               && ep->ContextRecord && ep->ContextRecord->Rip == ad;
+#ifdef W3_CRASHTEST
+        if (g_testCrash == 6) odd = er->NumberParameters >= 2 && er->ExceptionInformation[0] == 8;   // Ctrl+Alt+Shift+F6: raised outside witcher3.exe
+#endif
+        if (odd) {
+            LONG nth = InterlockedIncrement(&g_cpuRetries);
+            char at[192]; where(er->ExceptionAddress, at, sizeof at);
+            if (nth <= W3CF_CPU_RETRY_MAX) {
+                logf("processor error retry: the processor reported an error at %s (executing address 0x%llX) - retried, %ld of %d this session (CpuErrorRetry=1). The cause is still there: see the tips in the README",
+                     at, (unsigned long long)er->ExceptionInformation[1], (long)nth, W3CF_CPU_RETRY_MAX);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (nth == W3CF_CPU_RETRY_MAX + 1)
+                logf("processor error retry: the processor reported an error at %s again - not retried, the limit of %d per session is reached", at, W3CF_CPU_RETRY_MAX);
+        }
+    }
     if (fatal_looking(c) && c != EXCEPTION_STACK_OVERFLOW && InterlockedIncrement(&g_noticed) <= 5) {
         char at[192]; where(ep->ExceptionRecord->ExceptionAddress, at, sizeof at);
         logf("exception: 0x%08lX (%s) at %s - first notice, the game may still handle it", (unsigned long)c, exc_name(c), at);
@@ -2558,6 +2950,11 @@ static DWORD WINAPI crash_keys(LPVOID unused) {
             logf("TEST: Ctrl+Alt+Shift+F6 - the processor error: an execute fault at an address that is not the crash address");
             ULONG_PTR args[2] = { 8, (ULONG_PTR)g_base & ~(ULONG_PTR)0xFFFFFFFF };   // like 0x7FF600000000 in a player's report
             RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 2, args);
+            // Only reached with CpuErrorRetry=1: the retry answered "carry on", so RaiseException returned. Each
+            // further key press is one more processor error; press number W3CF_CPU_RETRY_MAX + 1 must crash.
+            logf("TEST: the processor error was retried and the game goes on (%ld of %d retries used)", (long)g_cpuRetries, W3CF_CPU_RETRY_MAX);
+            Sleep(1000);                                     // one key press, one error
+            g_testCrash = 0;
         }
         // Ctrl+Alt+Shift+F5 (no crash): plays "another mod hooks function B after W3CrashFix". B's start is pointed at
         // a second jump in the stub page, which goes on to the guard's stub, so the game runs exactly as before; only
@@ -2700,8 +3097,8 @@ static const char g_licIntro[] =
     "W3CrashFix is free software under the GNU General Public License, version 3 or later. It comes WITHOUT ANY WARRANTY: you use it at your own risk.\r\n\r\n"
     // 3.2.0: "no game code" no longer holds (the game bug guard); kept about as long as before, because the text
     // box is 64 dialog units high. The setting that switches it off is in W3CrashFix.ini, with its note.
-    "It notices a crash of the game and saves a report about it on your PC. It changes no game files, blocks one known "
-    "game bug while the game runs, and the mod itself sends nothing over the internet.\r\n\r\n"
+    "It notices a crash of the game and saves a report about it on your PC. It changes no game files, blocks known "
+    "game bugs while the game runs, and the mod itself sends nothing over the internet.\r\n\r\n"
     "Please read the license below, then click \"OK (Apply this mod)\". To decline, tick the box at the bottom first: "
     "W3CrashFix is then switched off and removed from this game.";
 static const char g_licText[] = W3CF_LICENSE_TEXT;
@@ -3045,6 +3442,11 @@ static void write_send_page(void) {
     put(f, "W3CrashFix.activity.log</code><br><span class=\"s\">It holds the session that is running now, or the last one if the game is closed. "
            "Best sent after you close the game and before you start it again: at the next start it is renamed to "
            "<code>W3CrashFix.activity.previous.log</code> (you can send that one instead), and the start after that replaces it.</span></p>"
+           // 3.5.0 (Onno, 7 Dec 2026: "Yes, write both"): three uploads in a few days held this page instead of, or next to, the
+           // log. Windows hides file endings by default, so the two look alike in a file window.
+           "<p class=\"o\"><b>Please send the log, not this page.</b> This page (<code>W3CrashFix-send-log</code>) only helps you send the log; "
+           "there is no log in it. If you pick the file yourself, choose <code>W3CrashFix.activity</code>. Windows may show it with "
+           "<code>.log</code> at the end.</p>"
            "<p class=\"sb\"><a class=\"b\" target=\"_blank\" rel=\"noopener\" href=\"" W3CF_UPLOAD_URL "\" data-p=\"");
     put(f, dirEsc);
     put(f, "W3CrashFix.activity.log\" onclick=\"cp(this)\">Send the activity log</a> <span class=\"s\" id=\"c\"></span></p>"
@@ -3059,9 +3461,11 @@ static void write_send_page(void) {
            "<p class=\"s\">Ctrl+V pasted nothing? <button class=\"b g\" data-p=\"");
     put(f, dirEsc);
     put(f, "W3CrashFix.activity.log\" onclick=\"cp(this)\">Copy the file's path</button> and paste it again into the &quot;File name&quot; box.</p>"
-           "<p class=\"s\">Did the game crash? Then send the crash log instead: W3CrashFix opens a report page for it after the crash.</p>"
+           "<p class=\"s\">Did the game crash? Then send the crash log instead: W3CrashFix opens a report page for it after the crash. "
+           "You can open that page again: it is <code>W3CrashFix-report.html</code>, in the same folder as this page.</p>"
            "<p class=\"s\">What is sent: only the file you pick, and the name you type on the upload page. The log is technical data, which can "
-           "include the folder the game is installed in and the folder names of your in-game mods. Only the mod's author can see uploaded files. "
+           "include the folder the game is installed in, the folder names of your in-game mods and the file names of other DLL and ASI mods in "
+           "the game folder. Only the mod's author can see uploaded files. "
            "The &quot;report id&quot; in it is a random number made on your PC, so that several logs from the same machine/installation can be "
            "recognised; W3CrashFix puts nothing about you in it. A log sent this way can't be answered. For questions, use the "
            "<a target=\"_blank\" rel=\"noopener\" href=\"https://www.nexusmods.com/witcher3/mods/15624?tab=posts\">posts on Nexus Mods</a> or the "
@@ -3097,6 +3501,9 @@ static void start_work(void) {
     // came at the second start; Onno, 3 Dec 2026: "GameBugGuard=1 has no explanation").
     char sgv[8]; ini_get(L"GameBugGuard", sgv, sizeof sgv);
     if (!sgv[0]) ini_set(L"GameBugGuard", "1");          // visible, on by default
+    char crv[8]; ini_get(L"CpuErrorRetry", crv, sizeof crv);
+    if (!crv[0]) ini_set(L"CpuErrorRetry", "0");         // visible, off by default (see "processor error retry")
+    if (g_cpuRetry) logf("processor error retry: on (CpuErrorRetry=1 in W3CrashFix.ini, experimental): a processor error is retried at most %d times this session; the note in W3CrashFix.ini explains the risk", W3CF_CPU_RETRY_MAX);
     ini_shorten_notes();
     load_report_id();
     ini_note_settings();
@@ -3104,10 +3511,17 @@ static void start_work(void) {
     write_send_page();
     // The game bug guard: on unless GameBugGuard=0. Installed here, before the game loads anything.
     sg_install(strcmp(sgv, "0") != 0);
+    unsigned tlTest = 0, olTest = 0;                     // the texture list and object list guards (see there), under the same setting
+#ifdef W3_CRASHTEST
+    char tlv[16]; ini_get(L"TextureListTestLimit", tlv, sizeof tlv); tlTest = (unsigned)strtoul(tlv, NULL, 10);
+    char olv[16]; ini_get(L"ObjectListTestLimit", olv, sizeof olv); olTest = (unsigned)strtoul(olv, NULL, 10);
+#endif
+    tl_install(strcmp(sgv, "0") != 0, tlTest);
+    ol_install(strcmp(sgv, "0") != 0, olTest);
     guard_filter(1);
     AddVectoredExceptionHandler(1, crash_notice);
 #ifdef W3_CRASHTEST
-    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer");
+    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer");
     HANDLE k = CreateThread(NULL, 0, crash_keys, NULL, 0, NULL);
     if (k) CloseHandle(k);
 #endif

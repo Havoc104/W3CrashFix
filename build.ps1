@@ -12,6 +12,7 @@ param([switch]$Package, [switch]$CrashTest, [switch]$WindowTest, [string]$Zig)
 #                              Run it whenever the code that handles windows after a crash has changed.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+[Environment]::CurrentDirectory = $PSScriptRoot   # .NET calls with a relative path use this one, not Set-Location's
 if (-not $Zig) {
     $local = Get-ChildItem tools -Recurse -Filter zig.exe -ErrorAction SilentlyContinue | Select-Object -First 1
     $Zig = if ($local) { $local.FullName } else { 'zig' }
@@ -142,13 +143,35 @@ if ($log -match 'game bug guard: on') { throw 'test_diag: the game bug guard pat
 # 3.4.0, the experimental slot limit: test builds run the real stubs on slots -1, 0, 1, 234861, 234862 and
 # 1902126784 (from a player's report), the limit on and off (see sg_stubtest in w3crashfix.c).
 if ($CrashTest -and $log -notmatch 'game bug guard: stub test passed') { throw "test_diag: the game bug guard's stub test did not pass: $([regex]::Match($log, 'game bug guard: stub test[^\r\n]*').Value)" }
+# 3.5.0, the texture list guard: not on the stand-in game (other code); test builds run its stub with room and when full.
+if ($log -notmatch 'texture list guard: not installed - the game''s code at witcher3\.exe\+0x1C9ADDC is not that of 5\.0\.17') { throw 'test_diag: the texture list guard did not refuse the stand-in game' }
+if ($log -match 'texture list guard: on') { throw 'test_diag: the texture list guard patched a game whose code is not that of 5.0.17' }
+if ($CrashTest -and $log -notmatch 'texture list guard: stub test passed') { throw "test_diag: the texture list guard's stub test did not pass: $([regex]::Match($log, 'texture list guard: stub test[^\r\n]*').Value)" }
+# 3.5.0, the object list guard: the same checks.
+if ($log -notmatch 'object list guard: not installed - the game''s code at witcher3\.exe\+0x2686AA0 is not that of 5\.0\.17') { throw 'test_diag: the object list guard did not refuse the stand-in game' }
+if ($log -match 'object list guard: on') { throw 'test_diag: the object list guard patched a game whose code is not that of 5.0.17' }
+if ($CrashTest -and $log -notmatch 'object list guard: stub test passed') { throw "test_diag: the object list guard's stub test did not pass: $([regex]::Match($log, 'object list guard: stub test[^\r\n]*').Value)" }
 if ((IniVal "$t\W3CrashFix.ini" 'GameBugGuard') -ne '1') { throw 'test_diag: GameBugGuard=1 was not written to W3CrashFix.ini' }
+# 3.5.0: the processor error retry is off by default, visible, and silent while off.
+if ((IniVal "$t\W3CrashFix.ini" 'CpuErrorRetry') -ne '0') { throw 'test_diag: CpuErrorRetry=0 was not written to W3CrashFix.ini (it must be visible and off by default)' }
+if ($log -match 'processor error retry') { throw 'test_diag: the log mentions the processor error retry although CpuErrorRetry=0' }
 # 3.4.0: already after this FIRST start every setting line has its explanation (3.3.0 wrote GameBugGuard=1 after the
 # explanations were added, so a new W3CrashFix.ini lacked that note until the second start; Onno, 3 Dec 2026).
 $iniFirst = Get-Content "$t\W3CrashFix.ini" -Raw
-foreach ($k in 'GpuCrashDetails', 'CrashDump', 'OpenReportPage', 'GameBugGuard', 'DefaultsSet', 'ReportId', 'LicenseAccepted', 'UnknownCrashPending') {
+foreach ($k in 'GpuCrashDetails', 'CrashDump', 'CpuErrorRetry', 'OpenReportPage', 'GameBugGuard', 'DefaultsSet', 'ReportId', 'LicenseAccepted', 'UnknownCrashPending') {
     if ($iniFirst -match "(?m)^$k=" -and $iniFirst -notmatch "; ${k}: ") { throw "test_diag: after the first game start, $k= has no explanation in W3CrashFix.ini" }
 }
+# 3.5.0: the GameBugGuard note of 3.2.0 to 3.4.0 names one bug; it is replaced once by the current one, the value stays.
+$oldGuard = "; GameBugGuard: 1 = W3CrashFix stops a known game bug that can crash`r`n; the game right after loading (default). Each time it does, a line`r`n; goes into W3CrashFix.activity.log. 0 = off: the game is not touched.`r`n; Takes effect at the next game start.`r`n"
+$iniOld = [regex]::Replace($iniFirst, '(?s); GameBugGuard: .*?(?=GameBugGuard=)', $oldGuard).Replace('GameBugGuard=1', 'GameBugGuard=0')
+if (-not $iniOld.Contains($oldGuard + 'GameBugGuard=0')) { throw 'test_diag: could not make an old-style GameBugGuard note for the upgrade test' }
+Set-Content "$t\W3CrashFix.ini" $iniOld -Encoding ascii -NoNewline
+1..2 | ForEach-Object { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null }; $global:LASTEXITCODE = 0   # twice: replaced once only
+$iniNew = Get-Content "$t\W3CrashFix.ini" -Raw
+if (([regex]::Matches($iniNew, '; GameBugGuard: ')).Count -ne 1 -or $iniNew.Contains('stops a known game bug') -or -not $iniNew.Contains('stops three known game bugs') -or $iniNew -notmatch '(?m)^GameBugGuard=0\r?$') { throw 'test_diag: the old GameBugGuard note was not replaced once, or its value changed' }
+if ($iniNew.Replace('GameBugGuard=0', 'GameBugGuard=1') -ne $iniFirst) { throw 'test_diag: replacing the GameBugGuard note changed something else in W3CrashFix.ini' }
+Set-Content "$t\W3CrashFix.ini" $iniFirst -Encoding ascii -NoNewline
+'Test passed: the GameBugGuard note of an earlier version is replaced once, its value stays'
 if ($code -eq 0) {
     if ($log -notmatch 'caller=witcher3\.exe\+0x[0-9A-F]+') { throw 'test_diag: heap caller was not named' }
     if ($log -notmatch 'driver: \d+\.\d+\.\d+\.\d+') { throw 'test_diag: the graphics driver version was not logged (2.0.0)' }
@@ -245,7 +268,7 @@ if ($code -eq 0) {
     # 3.1.0: the "sending is of no use, deleted without being analysed" notice is for games older than patch 5.02 only.
     # The stand-in counts as 5.02 or newer, so neither page may show it. (The old-game side has no stand-in to test with.)
     if ($sp.Contains('of no use') -or $rp.Contains('of no use')) { throw 'test_diag: the "of no use" notice for old games shows on a 5.02 game' }
-    foreach ($need in 'Send the activity log', 'u.pcloud.com/#/puplink?code=', 'W3CrashFix.activity.log" onclick="cp(this)">Send the activity log</a>', 'also from a game that did not crash', 'W3CrashFix.activity.previous.log', "Copy the file's path") {
+    foreach ($need in 'Send the activity log', 'u.pcloud.com/#/puplink?code=', 'W3CrashFix.activity.log" onclick="cp(this)">Send the activity log</a>', 'also from a game that did not crash', 'W3CrashFix.activity.previous.log', "Copy the file's path", 'Please send the log, not this page.', 'choose <code>W3CrashFix.activity</code>', 'the file names of other DLL and ASI mods') {
         if (-not $sp.Contains($need)) { throw "test_diag: the send page lacks '$need'" }
     }
     if (([regex]::Matches($sp, '<script')).Count -ne 1) { throw 'test_diag: the send page must have exactly one script' }
@@ -366,6 +389,36 @@ if ($code -eq 0) {
     $cpuPage = Get-Content "$t\W3CrashFix-report.html" -Raw
     if (-not $cpuPage.Contains('The processor reported an error')) { throw 'test_diag: crashcpu: the report page lacks known crash 2' }
     if ($cpuPage.Contains('This crash is new to us')) { throw 'test_diag: crashcpu: the report page calls known crash 2 unknown' }
+    if ($cl.Contains('processor error retry')) { throw 'test_diag: crashcpu: the crash log mentions the retry although CpuErrorRetry=0' }
+    # 3.5.0: known crash 2 names the experimental setting, off by default, with its risk, in the log and on the page.
+    $offTip = 'Experimental, off by default: with CpuErrorRetry=1 in W3CrashFix.ini, W3CrashFix lets the game carry on after this error instead of crashing, at most 3 times per game session. It does not remove the cause and it has a risk: read the note above that setting first.'
+    if (-not $cl.Contains($offTip)) { throw 'test_diag: crashcpu: the crash log lacks the tip about CpuErrorRetry' }
+    if (-not $cpuPage.Contains('with CpuErrorRetry=1 in W3CrashFix.ini, W3CrashFix lets the game carry on')) { throw 'test_diag: crashcpu: the report page lacks the tip about CpuErrorRetry' }
+    # 3.5.0, the processor error retry (experimental, off by default): with CpuErrorRetry=1 one such error is
+    # retried, the stand-in goes on and ends by itself (exit code 24, "did not crash"), and no crash log is written.
+    # Four in a row: three are retried and logged, the fourth crashes as known crash 2, and the report says how often
+    # it was retried. Afterwards the setting goes back to 0.
+    Remove-Item $clf, "$t\W3CrashFix-report.html"
+    (Get-Content "$t\W3CrashFix.ini") -replace '^CpuErrorRetry=0$', 'CpuErrorRetry=1' | Set-Content "$t\W3CrashFix.ini" -Encoding ascii
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashcpu | Out-Null
+    if ($LASTEXITCODE -ne 24) { throw "test_diag: retry: with CpuErrorRetry=1 the stand-in did not go on after one processor error (exit code $LASTEXITCODE, expected 24)" }
+    $global:LASTEXITCODE = 0
+    if (Test-Path $clf) { throw 'test_diag: retry: a crash log was written although the processor error was retried' }
+    $rl = Get-Content "$t\W3CrashFix.activity.log" -Raw
+    if (-not $rl.Contains('processor error retry: on (CpuErrorRetry=1 in W3CrashFix.ini, experimental)')) { throw 'test_diag: retry: the log does not say that the retry is on' }
+    if ($rl -notmatch 'processor error retry: the processor reported an error at witcher3\.exe\+0x[0-9A-F]+ \(executing address 0x7FF600000000\) - retried, 1 of 3 this session') { throw 'test_diag: retry: the retry was not logged' }
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashcpu4 | Out-Null; Clear-DumpOffer $t
+    $global:LASTEXITCODE = 0
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: retry: the fourth processor error in a row made no crash log (the limit of 3 did not hold)' }
+    if (-not $cl.Contains('- retried, 3 of 3 this session')) { throw 'test_diag: retry: the third retry is not in the crash log' }
+    if (-not $cl.Contains('again - not retried, the limit of 3 per session is reached')) { throw 'test_diag: retry: the log does not say that the limit was reached' }
+    if (-not $cl.Contains('[CRASH] processor error retry: on (CpuErrorRetry=1), retried 3 time(s) this session')) { throw 'test_diag: retry: the crash log lacks the retry count' }
+    if (-not $cl.Contains('Known crash: The processor reported an error')) { throw 'test_diag: retry: the crash after the limit is not shown as known crash 2' }
+    if (-not $cl.Contains('The experimental retry was on (CpuErrorRetry=1 in W3CrashFix.ini): it let the game carry on 3 time(s) this session before this crash. The cause is still there.')) { throw 'test_diag: retry: the known-crash tip does not say how often the retry stepped in' }
+    if ($cl.Contains('Experimental, off by default: with CpuErrorRetry=1')) { throw 'test_diag: retry: the report suggests switching on a retry that was already on' }
+    if (-not (Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('The experimental retry was on')) { throw 'test_diag: retry: the report page lacks the retry count' }
+    (Get-Content "$t\W3CrashFix.ini") -replace '^CpuErrorRetry=1$', 'CpuErrorRetry=0' | Set-Content "$t\W3CrashFix.ini" -Encoding ascii
     Remove-Item $mods, $dlc -Recurse -Force
     # 3.1.0 add-on hint: a crash inside a stand-in tw3se.dll (built from src\test_addon.c, named tw3se.dll, with a
     # version resource) must be named in the call stack, and the verdict must carry the hint for the version that is
@@ -441,9 +494,9 @@ END
             if (-not $c.Contains('Also in the call stack: W3PtSlotFix.asi')) { throw "test_diag: W3PtSlotFix ($state): the file is not named" }
             if (-not $c.Contains('It is named here, not blamed: this crash is a known bug in the game itself.')) { throw "test_diag: W3PtSlotFix ($state): the file is not named neutrally" }
             if ($c.Contains('most likely caused by another mod')) { throw "test_diag: W3PtSlotFix ($state): the verdict blames the add-on for a game bug" }
-            if (-not $c.Contains('W3PtSlotFix.asi seems to be meant to prevent this same game bug, but it did not prevent this crash.')) { throw "test_diag: W3PtSlotFix ($state): the W3PtSlotFix sentence is missing" }
+            if (-not $c.Contains('W3PtSlotFix.asi fixes a different path tracing bug (a violet glow on some clothing), but it sits on the game''s way into the same game function.')) { throw "test_diag: W3PtSlotFix ($state): the W3PtSlotFix sentence is missing" }
             if (-not $c.Contains('Known crash: The game read far outside one of its own tables')) { throw "test_diag: W3PtSlotFix ($state): known crash 1 is missing" }
-            $off = $c.Contains('turning it on (GameBugGuard=1) is the next thing to try, best without W3PtSlotFix.asi')
+            $off = $c.Contains('turning it on (GameBugGuard=1) is the next thing to try, if it happens again also without W3PtSlotFix.asi')
             $both = $c.Contains('Try with only one of the two: W3CrashFix''s guard (GameBugGuard=1) or W3PtSlotFix.asi.')
             if ($state -eq 'guardoff' -and (-not $off -or $both)) { throw 'test_diag: W3PtSlotFix (guard off): the advice is not "turn the guard on"' }
             if ($state -ne 'guardoff' -and (-not $both -or $off)) { throw "test_diag: W3PtSlotFix ($state): the advice is not ""only one of the two""" }
@@ -468,6 +521,45 @@ END
         Remove-Item "$t\W3PtSlotFix.asi" -ErrorAction SilentlyContinue      # after the report id cases, which crash through it too
         'Test passed: test builds keep the ini''s own report id and report it with _1337testlulz'
     }
+    # 3.5.0 (Onno, 5 Dec 2026: "yes, add it"): a crash INSIDE W3PtSlotFix.asi, renamed with a prefix as in the player's
+    # report, is called the guard's game bug read by that file, with the advice to try without it. No test hook needed.
+    Copy-Item "$t\tw3se.dll" "$t\00_W3PtSlotFix.asi" -Force
+    try {
+        Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+        & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashaddon 00_W3PtSlotFix.asi | Out-Null; $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+        $f = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
+        if (-not (Test-Path $f)) { throw 'test_diag: crash inside 00_W3PtSlotFix.asi: no crash log' }
+        $c = Get-Content $f -Raw
+        if ($c -notmatch 'Crash: [^\r\n]* at 00_W3PtSlotFix\.asi\+0x') { throw 'test_diag: crash inside 00_W3PtSlotFix.asi: the crash address is not in that file' }
+        if (-not $c.Contains('The crash happened inside W3PtSlotFix.asi itself.')) { throw 'test_diag: crash inside 00_W3PtSlotFix.asi: the W3PtSlotFix hint is missing' }
+        if (-not $c.Contains('Try without W3PtSlotFix.asi (you lose its violet glow fix while you test), with W3CrashFix''s game bug guard on (GameBugGuard=1, the default).')) { throw 'test_diag: crash inside 00_W3PtSlotFix.asi: the advice is missing' }
+        if ($c.Contains('most likely caused by another mod')) { throw 'test_diag: crash inside 00_W3PtSlotFix.asi: the general add-on sentence is still there' }
+        $pg = Get-Content "$t\W3CrashFix-report.html" -Raw -ErrorAction SilentlyContinue
+        if ($pg -and -not $pg.Contains('The crash happened inside W3PtSlotFix.asi itself.')) { throw 'test_diag: crash inside 00_W3PtSlotFix.asi: the report page lacks the hint' }
+    } finally { Remove-Item "$t\00_W3PtSlotFix.asi" -ErrorAction SilentlyContinue }
+    'Test passed: a crash inside W3PtSlotFix.asi (any prefix) gets the W3PtSlotFix hint'
+    # 3.5.0 (Onno, 7 Dec 2026: "Yes, write both"): a crash inside the graphics driver's file. The stand-in is the test add-on
+    # under AMD's file name. In the game folder it is an add-on like any other, so no driver advice; with the test build's
+    # W3CF_TEST_DRIVER it counts as the driver's own file: the advice is there, nobody is blamed, the crash stays unknown.
+    Copy-Item "$t\tw3se.dll" "$t\amdxc64.dll" -Force
+    try {
+        foreach ($asDriver in @($false) + @($true | Where-Object { $CrashTest })) {
+            Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+            if ($asDriver) { $env:W3CF_TEST_DRIVER = '1' }
+            try { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashaddon amdxc64.dll | Out-Null } finally { Remove-Item Env:W3CF_TEST_DRIVER -ErrorAction SilentlyContinue }
+            $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+            $f = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
+            if (-not (Test-Path $f)) { throw "test_diag: crash inside amdxc64.dll (as driver: $asDriver): no crash log" }
+            $c = Get-Content $f -Raw
+            if ($c -notmatch 'Crash: [^\r\n]* at amdxc64\.dll\+0x') { throw "test_diag: crash inside amdxc64.dll (as driver: $asDriver): the crash address is not in that file" }
+            $advice = $c -match 'The crash happened inside the graphics driver \(amdxc64\.dll 1\.4\.5\.0\), not in the game''s own code\.' -and $c.Contains('update the graphics driver, or, if the crashes began after a driver update, go back to the version before it.')
+            $blame = $c.Contains('most likely caused by another mod')
+            if ($asDriver -and (-not $advice -or $blame)) { throw "test_diag: crash inside the graphics driver: advice $advice, blames an add-on $blame (expected True, False)" }
+            if ($asDriver -and -not $c.Contains('This crash is one we do not know yet.')) { throw 'test_diag: crash inside the graphics driver: it no longer counts as an unknown crash' }
+            if (-not $asDriver -and ($c.Contains('inside the graphics driver') -or -not $blame)) { throw 'test_diag: an amdxc64.dll in the game folder is taken for the graphics driver' }
+        }
+    } finally { Remove-Item "$t\amdxc64.dll" -ErrorAction SilentlyContinue }
+    "Test passed: a driver's file name in the game folder is an add-on$(if ($CrashTest) { '; a crash inside the graphics driver gets the driver advice' })"
     Remove-Item "$t\tw3se.dll" -ErrorAction SilentlyContinue
     'Test passed: add-on hint (tw3se.dll 1.4.4.0 yes, 1.4.5.0 no)'
     # A personalised report id (since 1.6.2): kept as the user wrote it. One with characters that are not allowed is

@@ -204,7 +204,11 @@ int wmain(int argc, wchar_t **argv) {
     // Argument "crashcpu" (known crash 2, the processor error): an access violation "executing" an address that is not
     // the crash address, as in the players' reports. RtlRaiseException puts its caller's address (this program, the
     // stand-in witcher3.exe) in the record as the crash address, and keeps the two parameters as given.
-    if (argc > 2 && !wcscmp(argv[2], L"crashcpu")) {
+    // "crashcpu4" (3.5.0, the processor error retry): the same error four times in a row. With CpuErrorRetry=1 the
+    // first three are retried (each call returns) and the fourth crashes; "crashcpu" with CpuErrorRetry=1 returns once
+    // and the program ends without a crash (exit code 24).
+    if (argc > 2 && (!wcscmp(argv[2], L"crashcpu") || !wcscmp(argv[2], L"crashcpu4"))) {
+        int times = !wcscmp(argv[2], L"crashcpu4") ? 4 : 1;
         SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
         Sleep(200);
         void (WINAPI *rre)(EXCEPTION_RECORD *) = (void (WINAPI *)(EXCEPTION_RECORD *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlRaiseException");
@@ -214,7 +218,7 @@ int wmain(int argc, wchar_t **argv) {
         r.NumberParameters = 2;
         r.ExceptionInformation[0] = 8;                      // executing
         r.ExceptionInformation[1] = (ULONG_PTR)0x7FF600000000ULL;   // like a player's report: not where the program is
-        rre(&r);
+        for (int i = 0; i < times; i++) { rre(&r); Sleep(50); }
         printf("crashcpu: did not crash\n");
         return 24;
     }
