@@ -419,6 +419,52 @@ if ($code -eq 0) {
     if ($cl.Contains('Experimental, off by default: with CpuErrorRetry=1')) { throw 'test_diag: retry: the report suggests switching on a retry that was already on' }
     if (-not (Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('The experimental retry was on')) { throw 'test_diag: retry: the report page lacks the retry count' }
     (Get-Content "$t\W3CrashFix.ini") -replace '^CpuErrorRetry=1$', 'CpuErrorRetry=0' | Set-Content "$t\W3CrashFix.ini" -Encoding ascii
+    # Known crash 3 (Onno, 8 Dec 2026: "yes, write the swap chain explanation for the next release"): the stand-in asks for
+    # a swap chain that Windows refuses and stops with a breakpoint. The watch must log the error code, the report must show
+    # known crash 3 and must not blame the 153 mods. With a good swap chain after the bad one it is an ordinary crash.
+    foreach ($arg in 'crashswap', 'crashswapok') {
+        Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+        $so = & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" $arg; $sx = $LASTEXITCODE; $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+        if ($sx -in 3, 25, 26, 27) { throw "test_diag: ${arg}: the stand-in did not get to its crash (exit code $sx): $so" }
+        $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+        if (-not $cl) { throw "test_diag: ${arg}: no crash log" }
+        if ($cl -notmatch 'Crash: exception 0x80000003 \([^)]*\) at witcher3\.exe\+0x') { throw "test_diag: ${arg}: the crash is not a breakpoint inside witcher3.exe" }
+        if ($cl -notmatch 'picture output: creating the swap chain FAILED with 0x887A0001 \(INVALID_CALL[^)]*\); 320x200, [^\r\n]*no output given, caller=witcher3\.exe\+0x') { throw "test_diag: ${arg}: the failed swap chain was not logged with its error code" }
+        $page = Get-Content "$t\W3CrashFix-report.html" -Raw
+        $known = $cl.Contains('Known crash: The game could not create its picture output') -and $page.Contains('The game could not create its picture output')
+        if ($arg -eq 'crashswap') {
+            if ($cl -notmatch 'Picture output: the last try to create it FAILED with 0x887A0001') { throw 'test_diag: crashswap: the summary lacks the failed picture output' }
+            if (-not $known) { throw 'test_diag: crashswap: known crash 3 is missing from the crash log or the report page' }
+            if (-not $cl.Contains('its "Picture output" line can show the error code.')) { throw 'test_diag: crashswap: the last tip of known crash 3 is missing or cut off' }
+            if ($cl.Contains('is a likely cause')) { throw 'test_diag: crashswap: the verdict blames other mods' }
+            if ($page.Contains('This crash is new to us')) { throw 'test_diag: crashswap: the report page calls known crash 3 unknown' }
+        } else {
+            if ($cl -notmatch 'Picture output: created 1 time\(s\), failed 1 time\(s\) this session') { throw 'test_diag: crashswapok: the summary does not count the good and the failed swap chain' }
+            if ($cl.Contains('Known crash:')) { throw 'test_diag: crashswapok: a crash after a good swap chain is shown as a known crash' }
+        }
+    }
+    'Test passed: a failed picture output is logged with its error code and shown as a known crash'
+    # Stack overflow (Onno, 9 Dec 2026: "Yes, write it"): the report is written by a thread made beforehand. First the bad
+    # case: the crashed thread holds the heap's lock, so that thread can get stuck. The stand-in must still end by itself
+    # (the mod waits 40 s at most), and the crash address must be in the activity log. Then the normal case: a full report.
+    Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+    $dp = Start-Process "$PWD\$t\witcher3.exe" -ArgumentList "`"$PWD\$t\W3CrashFix.asi`" crashdeepheap" -WindowStyle Hidden -PassThru
+    if (-not $dp.WaitForExit(90000)) { $dp.Kill(); throw 'test_diag: crashdeepheap: the stand-in hung after a stack overflow with the heap locked' }
+    Clear-DumpOffer $t
+    if ((Get-Content "$t\W3CrashFix.activity.log" -Raw) -notmatch 'stack overflow: at witcher3\.exe\+0x[0-9A-F]+ - the crash report is written by another thread') { throw 'test_diag: crashdeepheap: the crash address is missing from the activity log' }
+    Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+    $dp = Start-Process "$PWD\$t\witcher3.exe" -ArgumentList "`"$PWD\$t\W3CrashFix.asi`" crashdeep" -WindowStyle Hidden -PassThru
+    if (-not $dp.WaitForExit(90000)) { $dp.Kill(); throw 'test_diag: crashdeep: the stand-in hung after a stack overflow' }
+    Clear-DumpOffer $t
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: crashdeep: no crash log after a stack overflow' }
+    if ($cl -notmatch 'Crash: exception 0xC00000FD \(stack overflow\) at witcher3\.exe\+0x') { throw 'test_diag: crashdeep: the summary does not show the stack overflow' }
+    if ($cl -notmatch 'Call stack: witcher3\.exe\+0x[^\r\n]* < \.\.\. \d+ entries left out here \.\.\. < [^\r\n]*ntdll\.dll\+0x[0-9A-F]+\r?\n') { throw 'test_diag: crashdeep: the call stack is not shown from the crash to the start of the thread, shortened in the middle' }
+    if (-not $cl.Contains('This was a stack overflow: a part of the game ran out of the memory')) { throw 'test_diag: crashdeep: the verdict does not explain the stack overflow' }
+    if ($cl.Contains("W3CrashFix's own code is in the call stack")) { throw 'test_diag: crashdeep: the report takes its own thread for the crashed one' }
+    if ($cl.Contains('was not finished within 40 s')) { throw 'test_diag: crashdeep: the report took longer than 40 s' }
+    if (-not (Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('stack overflow')) { throw 'test_diag: crashdeep: the report page lacks the stack overflow' }
+    'Test passed: a stack overflow gets a full crash report, and the game still ends when that report gets stuck'
     Remove-Item $mods, $dlc -Recurse -Force
     # 3.1.0 add-on hint: a crash inside a stand-in tw3se.dll (built from src\test_addon.c, named tw3se.dll, with a
     # version resource) must be named in the call stack, and the verdict must carry the hint for the version that is
@@ -731,7 +777,7 @@ Remove-Item $u -Recurse -Force
 # The windows after a crash, outside the game (see -WindowTest at the top). The stand-in game crashes while one of its
 # own windows is frozen; the mod must open the folder window and the report page and then let the program end. If the
 # program is still there after 30 seconds, the mod is waiting for something it must never wait for.
-if ($WindowTest) {
+if ($WindowTest) { foreach ($wa in 'crashwin', 'crashdeepwin') {   # a plain crash, then a stack overflow (9 Dec 2026)
     # Onno, 20 Nov 2026: "if you open windows and tabs during building, could you close them when you're done?" The test
     # opens a folder window on build\test\window\... and the report page in the default browser; both are closed again
     # at the end. The folder window is found by its folder; the browser tab as the active report-page tab right after
@@ -745,16 +791,16 @@ if ($WindowTest) {
     Set-Content "$wt\W3CrashFix.ini" "[W3CrashFix]`r`nLicenseAccepted=$licId`r`nOpenReportPage=1" -Encoding ascii   # accepted: no license dialog in this test
     # Onno, 3 Dec 2026: "if you test something in chrome while chrome wasn't running, close chrome when ur done".
     $browsersBefore = @(Get-Process $browsers -ErrorAction SilentlyContinue | ForEach-Object ProcessName | Sort-Object -Unique)
-    $proc = Start-Process "$PWD\$wt\witcher3.exe" -ArgumentList "`"$PWD\$wt\W3CrashFix.asi`"", 'crashwin' -PassThru -WindowStyle Hidden
+    $proc = Start-Process "$PWD\$wt\witcher3.exe" -ArgumentList "`"$PWD\$wt\W3CrashFix.asi`"", $wa -PassThru -WindowStyle Hidden
     $ended = $proc.WaitForExit(30000)
     if ($ended -and $proc.ExitCode -eq 9) { throw 'window test: the frozen stand-in window was not visible, so the test proves nothing' }
     if (-not $ended) { Stop-Process -Id $proc.Id -Force; throw 'window test: the stand-in game was still there 30 seconds after its crash - the mod hangs in its crash handling' }
     $wl = Get-Content "$wt\W3CrashFix.activity.log" -Raw
-    foreach ($need in '!!!! CRASH: exception 0xC0000005', 'crash report: opened the folder', 'crash report: saved and opened W3CrashFix-report.html', 'always on top: ') {
+    foreach ($need in $(if ($wa -eq 'crashwin') { '!!!! CRASH: exception 0xC0000005' } else { '!!!! CRASH: exception 0xC00000FD' }), 'crash report: opened the folder', 'crash report: saved and opened W3CrashFix-report.html', 'always on top: ') {
         if (-not $wl.Contains($need)) { throw "window test: the log lacks '$need'" }
     }
     if ($wl.Contains('took longer than 12 seconds')) { throw 'window test: opening the windows ran into the 12-second limit' }
-    'Window test passed: with a frozen window of its own, the stand-in game ended by itself after its crash. Log lines:'
+    "Window test passed ($wa): with a frozen window of its own, the stand-in game ended by itself after its crash. Log lines:"
     ($wl -split "`r?`n" | Where-Object { $_ -match 'crash report:' }) | ForEach-Object { '  ' + $_ }
     # Clean up what the test opened.
     $full = (Resolve-Path $wt).Path; $closed = @()
@@ -781,7 +827,7 @@ if ($WindowTest) {
         $closed += "$name (it was not running before the test; $n window(s) asked to close)"
     }
     if ($closed) { 'Closed after the window test: ' + ($closed -join ', ') }
-}
+} }
 
 # A release build must not contain the crash-test keys.
 if (-not $CrashTest -and (Select-String -Path build\W3CrashFix.asi, build\dinput8.dll -Pattern 'crash keys are enabled' -Encoding ascii -Quiet)) {
@@ -791,7 +837,7 @@ if (-not $CrashTest -and (Select-String -Path build\W3CrashFix.asi, build\dinput
 foreach ($f in 'build\W3CrashFix.asi', 'build\dinput8.dll') {
     if (-not (Select-String -Path $f -Pattern 'license: asking the user' -Encoding ascii -Quiet)) { throw "The license dialog is missing from $f." }
 }
-if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F6, F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard with slot 0, F3 / F4 with a slot far too large, F5 plays another mod hooking it). Do not release it.' }
+if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F1, F2, F6, F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard with slot 0, F3 / F4 with a slot far too large, F5 plays another mod hooking it). Do not release it.' }
 
 if ($Package) {
     $ver = (Select-String src\w3crashfix.c -Pattern '#define W3CF_VERSION "(.+)"').Matches[0].Groups[1].Value

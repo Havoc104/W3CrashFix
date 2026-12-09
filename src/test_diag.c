@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 
 #define CODE __attribute__((section(".text"), used))
 CODE static const unsigned char pad0[64] = {0xcc};
@@ -119,6 +120,13 @@ static DWORD WINAPI frozen_window(LPVOID unused) {
     return 0;
 }
 
+static volatile int g_deepStop;                         // never set: deep() calls itself until the stack is full
+static __attribute__((noinline)) int deep(unsigned n) {
+    volatile char b[200];
+    b[n % sizeof b] = (char)n;
+    return g_deepStop ? 0 : deep(n + 1) + b[n % sizeof b];
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) { puts("usage: witcher3.exe <path to W3CrashFix.asi or dinput8.dll>"); return 2; }
     volatile const unsigned char *keep[] = {pad0, f_ensure, f_forcenew, f_invalidate, f_createpage, f_vecgrow, area}; (void)keep;
@@ -177,12 +185,14 @@ int wmain(int argc, wchar_t **argv) {
     // a message again, like the window of a game that is frozen in a crash. Its title even begins like the report
     // page's. The mod's window handling after a crash must neither wait for this window nor mistake it for the
     // browser; the test passes if this program ends by itself. (A test build once hung on exactly this.)
-    if (argc > 2 && !wcscmp(argv[2], L"crashwin")) {
+    // "crashdeepwin": the same with a stack overflow, where the mod's report and windows come from another thread.
+    if (argc > 2 && (!wcscmp(argv[2], L"crashwin") || !wcscmp(argv[2], L"crashdeepwin"))) {
         HANDLE th = CreateThread(NULL, 0, frozen_window, NULL, 0, NULL);
         (void)th;
         Sleep(1000);
         if (!g_frozenShown) { puts("the frozen stand-in window is not visible, so the test would prove nothing"); return 9; }
         SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        if (!wcscmp(argv[2], L"crashdeepwin")) return deep(0);
         *(volatile int *)0 = 1;
     }
     // Argument "crashaddon" (3.1.0 add-on hint test): load tw3se.dll from this program's folder and crash inside its
@@ -221,6 +231,43 @@ int wmain(int argc, wchar_t **argv) {
         for (int i = 0; i < times; i++) { rre(&r); Sleep(50); }
         printf("crashcpu: did not crash\n");
         return 24;
+    }
+    // Argument "crashswap" (known crash 3, no picture output): after the mod's hooks are in, ask Windows for a swap chain
+    // it must refuse (flip model with one buffer), then stop with a breakpoint like the game does. "crashswapok": the same,
+    // but a good swap chain is created after the bad one, so the breakpoint must NOT count as known crash 3.
+    // Exit codes: 3 = no D3D12 device on this PC, 25 = the bad request was accepted, 26 = the good one failed.
+    if (argc > 2 && (!wcscmp(argv[2], L"crashswap") || !wcscmp(argv[2], L"crashswapok"))) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        ID3D12Device *dev = NULL; ID3D12CommandQueue *q = NULL; IDXGIFactory2 *fac = NULL; IDXGISwapChain1 *sc = NULL;
+        HRESULT (WINAPI *cf)(REFIID, void **) = (HRESULT (WINAPI *)(REFIID, void **))(void *)GetProcAddress(LoadLibraryW(L"dxgi.dll"), "CreateDXGIFactory1");
+        D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0 };
+        if (!cf || FAILED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev))
+            || FAILED(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void **)&q))
+            || FAILED(cf(&IID_IDXGIFactory2, (void **)&fac))) { puts("crashswap: no D3D12 device, queue or factory"); return 3; }
+        Sleep(5000);                                           // the mod waits 2 s after D3D12Core.dll appears
+        HWND w = CreateWindowExW(0, L"STATIC", L"test", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        DXGI_SWAP_CHAIN_DESC1 d = {0};
+        d.Width = 320; d.Height = 200; d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        d.BufferCount = 1;                                     // not allowed with the flip model
+        HRESULT hr = IDXGIFactory2_CreateSwapChainForHwnd(fac, (IUnknown *)q, w, &d, NULL, NULL, &sc);
+        if (SUCCEEDED(hr)) { puts("crashswap: the bad swap chain was accepted"); return 25; }
+        if (!wcscmp(argv[2], L"crashswapok")) {
+            d.BufferCount = 2; sc = NULL;
+            hr = IDXGIFactory2_CreateSwapChainForHwnd(fac, (IUnknown *)q, w, &d, NULL, NULL, &sc);
+            if (FAILED(hr)) { printf("crashswapok: the good swap chain failed 0x%08lX\n", (unsigned long)hr); return 26; }
+        }
+        __debugbreak();
+        return 27;
+    }
+    // Argument "crashdeep": a real stack overflow (a function that keeps calling itself). The mod must still write its
+    // normal report, from another thread. "crashdeepheap": the same while this thread holds the lock of the process heap,
+    // so the report thread can get stuck; this program must then still end by itself (the mod waits 40 s at most).
+    if (argc > 2 && (!wcscmp(argv[2], L"crashdeep") || !wcscmp(argv[2], L"crashdeepheap"))) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(500);
+        if (!wcscmp(argv[2], L"crashdeepheap")) HeapLock(GetProcessHeap());
+        return deep(0) ? 28 : 29;                              // not reached
     }
     // Argument "crash": crash on purpose, so the mod's crash report (log line, crash log, report page) can be checked.
     if (argc > 2 && !wcscmp(argv[2], L"crash")) {

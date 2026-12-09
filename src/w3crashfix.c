@@ -418,6 +418,58 @@ static int patch(void **slot, void *fn, void **orig) {
     return 1;
 }
 
+// ---------------------------------------------------------------- the picture output (swap chain)
+// Onno, 8 Dec 2026: "yes, write the swap chain explanation for the next release". A player's report (3.5.0, no mods, 21 s
+// after the start) had the game's own stop "Gpu Crash for unknown reasons" while the graphics card was still working.
+// The game's code showed why: IDXGIFactory2::CreateSwapChainForHwnd failed (the game tries it with an output, then
+// without), and its error check takes some graphics errors for a GPU crash. The error code was not in the report. So
+// this one Windows function is watched: the call goes through unchanged, its result is logged and kept for the report
+// (known crash 3). Nothing is retried or repaired. The game calls it at its start and rarely after that.
+typedef HRESULT (STDMETHODCALLTYPE *CreateSwapChainForHwnd_t)(IDXGIFactory2 *, IUnknown *, HWND, const DXGI_SWAP_CHAIN_DESC1 *,
+                                                              const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *, IDXGISwapChain1 **);
+static CreateSwapChainForHwnd_t o_CreateSwapChainForHwnd;
+static volatile LONG g_scWatched;                    // the function is being watched
+static volatile LONG g_scMade, g_scFailed;           // this session: created / failed
+static volatile LONG g_scLast;                       // result of the last call (an HRESULT; below 0 = failed)
+static volatile LONG g_scLastT;                      // when the last call failed (GetTickCount)
+static const char *sc_why(HRESULT r) {
+    return r == (HRESULT)0x887A0020 ? "DRIVER_INTERNAL_ERROR: an error inside the graphics driver" :
+           r == (HRESULT)0x887A0005 ? "DEVICE_REMOVED" :
+           r == (HRESULT)0x887A0006 ? "DEVICE_HUNG" :
+           r == (HRESULT)0x887A0007 ? "DEVICE_RESET" :
+           r == (HRESULT)0x887A0001 ? "INVALID_CALL: Windows did not accept the request" :
+           r == (HRESULT)0x887A0022 ? "NOT_CURRENTLY_AVAILABLE" :
+           r == (HRESULT)0x80070005 ? "E_ACCESSDENIED: for example, the window already has a picture output" :
+           r == (HRESULT)0x8007000E ? "E_OUTOFMEMORY: out of memory" : "another error";
+}
+static HRESULT STDMETHODCALLTYPE h_CreateSwapChainForHwnd(IDXGIFactory2 *self, IUnknown *queue, HWND w, const DXGI_SWAP_CHAIN_DESC1 *d,
+                                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs, IDXGIOutput *out, IDXGISwapChain1 **sc) {
+    HRESULT hr = o_CreateSwapChainForHwnd(self, queue, w, d, fs, out, sc);
+    LONG n;
+    if (FAILED(hr)) {
+        InterlockedExchange(&g_scLastT, (LONG)GetTickCount());
+        n = InterlockedIncrement(&g_scFailed);
+    } else n = InterlockedIncrement(&g_scMade);
+    InterlockedExchange(&g_scLast, (LONG)hr);
+    if (n <= 10) {                                       // at most ten lines of each kind per session
+        char caller[96], what[96] = "no description"; where(__builtin_return_address(0), caller, sizeof caller);
+        if (d) snprintf(what, sizeof what, "%ux%u, format %d, %u buffers, flags 0x%X", d->Width, d->Height, (int)d->Format, d->BufferCount, d->Flags);
+        if (FAILED(hr)) logf("picture output: creating the swap chain FAILED with 0x%08lX (%s); %s, %s output given, caller=%s",
+                             (unsigned long)hr, sc_why(hr), what, out ? "an" : "no", caller);
+        else logf("picture output: swap chain created (%s), caller=%s", what, caller);
+    }
+    return hr;
+}
+// For the crash report: what is known about the picture output, as one line.
+static void sc_state(char *out, size_t n) {
+    LONG last = g_scLast, made = g_scMade, failed = g_scFailed;
+    if (!g_scWatched) snprintf(out, n, "not watched");
+    else if (last < 0) snprintf(out, n, "the last try to create it FAILED with 0x%08lX (%s), %lu s before the crash; created %ld time(s), failed %ld time(s) this session",
+                                (unsigned long)last, sc_why((HRESULT)last), (unsigned long)((GetTickCount() - (DWORD)g_scLastT) / 1000), (long)made, (long)failed);
+    else if (made) snprintf(out, n, "created %ld time(s), failed %ld time(s) this session", (long)made, (long)failed);
+    else snprintf(out, n, "W3CrashFix has not seen the game create it");
+}
+
 // ---------------------------------------------------------------- the game version
 // Until 2.3.0 this part held THE FIX: a replacement for the game's descriptor page allocator function, the search
 // for that code in other game builds, and a diagnostic for builds it did not know. All of it is gone since 3.0.0:
@@ -434,7 +486,7 @@ static int g_oldGame;                                // the game is older than p
 // Built without it, g_accepted is always 1 and the mod starts working right away.
 static volatile LONG g_accepted = 1;                 // the user accepted the license (now or in an earlier session)
 #ifdef W3_CRASHTEST
-static volatile LONG g_testCrash;                    // 3 = plain crash (F7), 4 = GPU device removed (F9), 7 = empty pointer (F12)
+static volatile LONG g_testCrash;                    // 1 = stack overflow (F1), 2 = no picture output (F2), 3 = plain crash (F7), 4 = GPU device removed (F9), 7 = empty pointer (F12)
 #endif
 static int readable(const unsigned char *p, size_t n) {
     MEMORY_BASIC_INFORMATION mi;
@@ -1156,7 +1208,7 @@ static void sg_watch(void) {
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.5.0-5.0.17"
+#define W3CF_VERSION "3.6.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
@@ -1302,10 +1354,27 @@ static int gfx_driver_file(const char *file) {
     for (size_t i = 0; i < sizeof start / sizeof start[0]; i++) if (!_strnicmp(file, start[i], strlen(start[i]))) return 1;
     return 0;
 }
+// After a stack overflow the report is written by another thread than the one that crashed (see "stack overflow" below).
+// Then these two say which thread crashed; 0 / NULL = the crashed thread writes the report itself, as for every other crash.
+// Such a call stack is thousands of entries long, mostly the same few functions over and over. The report shows the first
+// W3CF_SO_FIRST (the crash and the functions that keep calling each other) and the last W3CF_SO_LAST (how it began).
+static NT_TIB *g_crTib;
+static DWORD g_crTid;
+#define W3CF_SO_FIRST 60
+#define W3CF_SO_LAST 24
 static void fmt_stack(const CONTEXT *start) {
     CONTEXT c = *start;
-    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    NT_TIB *tib = g_crTib ? g_crTib : (NT_TIB *)NtCurrentTeb();
     DWORD64 lo = (DWORD64)(ULONG_PTR)tib->StackLimit, hi = (DWORD64)(ULONG_PTR)tib->StackBase;
+    static DWORD64 tail[W3CF_SO_LAST]; int tn = 0;       // stack overflow: the latest entries after the first ones
+    if (g_crTid) {
+        // At the very end of a stack its recorded limit may not be up to date, so ask Windows whether the memory the walk
+        // starts at can be read. The walk only goes up from there. If it cannot be read, only the crash address is shown.
+        MEMORY_BASIC_INFORMATION mi;
+        lo = ~0ULL;
+        if (VirtualQuery((void *)(ULONG_PTR)c.Rsp, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            lo = (DWORD64)(ULONG_PTR)mi.BaseAddress;
+    }
     int n = 0, i = 0, more = 0, fn = 0;
     HMODULE files[24]; int nfiles = 0;
     HMODULE self = NULL;
@@ -1317,7 +1386,8 @@ static void fmt_stack(const CONTEXT *start) {
     if (!wl || wl >= sizeof win) wl = 0;
     for (; c.Rip || i == 0; i++) {
         if (g_crNFrames < (int)(sizeof g_crFrames / sizeof g_crFrames[0])) g_crFrames[g_crNFrames++] = c.Rip;
-        if (n < (int)sizeof g_crStack - 300) {
+        if (g_crTid && i >= W3CF_SO_FIRST) tail[tn++ % W3CF_SO_LAST] = c.Rip;
+        else if (n < (int)sizeof g_crStack - 300) {
             char at[192];
             if (!c.Rip) lstrcpyA(at, "0x0 (an empty address: the game called through an empty pointer)");
             else where((void *)(ULONG_PTR)c.Rip, at, sizeof at);
@@ -1358,6 +1428,11 @@ static void fmt_stack(const CONTEXT *start) {
         if (c.Rsp < prevRsp + 8 || c.Rsp > hi) break;              // must move up, and stay on this thread's stack
     }
     if (more) n += snprintf(g_crStack + n, sizeof g_crStack - n, " < ... and %d more (too many to list)", more);
+    if (tn > W3CF_SO_LAST) n += snprintf(g_crStack + n, sizeof g_crStack - n, " < ... %d entries left out here ...", tn - W3CF_SO_LAST);
+    for (int k = tn > W3CF_SO_LAST ? tn - W3CF_SO_LAST : 0; k < tn && n < (int)sizeof g_crStack - 300; k++) {
+        char at[192]; where((void *)(ULONG_PTR)tail[k % W3CF_SO_LAST], at, sizeof at);
+        n += snprintf(g_crStack + n, sizeof g_crStack - n, " < %s", at);
+    }
     if (!g_crStack[0]) lstrcpyA(g_crStack, "not available");
     if (!g_crFiles[0]) lstrcpyA(g_crFiles, "none found");
 }
@@ -2186,7 +2261,7 @@ static void crash_dump(EXCEPTION_POINTERS *ep, const wchar_t *dir) {
     if (!g_dumpWanted || !g_mdwd) return;
     g_dumpJob.f = CreateFileW(p, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (g_dumpJob.f == INVALID_HANDLE_VALUE) { logf("crash dump: could not create the file (%lu)", GetLastError()); return; }
-    g_dumpJob.x.ThreadId = GetCurrentThreadId(); g_dumpJob.x.ExceptionPointers = ep; g_dumpJob.x.ClientPointers = FALSE;
+    g_dumpJob.x.ThreadId = g_crTid ? g_crTid : GetCurrentThreadId(); g_dumpJob.x.ExceptionPointers = ep; g_dumpJob.x.ClientPointers = FALSE;
     g_dumpJob.ok = FALSE;
     HANDLE t = CreateThread(NULL, 0, dump_write, NULL, 0, NULL);
     if (!t) { CloseHandle(g_dumpJob.f); DeleteFileW(p); logf("crash dump: could not start the writer"); return; }
@@ -2234,7 +2309,8 @@ static DWORD WINAPI dred_switch_on(LPVOID held) {
     return 0;
 }
 
-static void crash_report(EXCEPTION_POINTERS *ep) {
+// Never inlined: its large stack frame must not become part of crash_filter, which also runs on a thread without stack.
+static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     DWORD code = er->ExceptionCode;
     char at[192]; where(er->ExceptionAddress, at, sizeof at);
@@ -2244,7 +2320,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
                  er->ExceptionInformation[0] == 1 ? "writing" : er->ExceptionInformation[0] == 8 ? "executing" : "reading",
                  (unsigned long long)er->ExceptionInformation[1]);
     logf("!!!! CRASH: exception 0x%08lX (%s%s) at %s", (unsigned long)code, exc_name(code), detail, at);
-    if (code == EXCEPTION_STACK_OVERFLOW) return;        // almost no stack left: the log line is all we can do
+    if (code == EXCEPTION_STACK_OVERFLOW && !g_crTid) return;   // no report thread: almost no stack left, this line is all we can do
     summary("CRASH");
     if (ep->ContextRecord) {
         fmt_regs(ep->ContextRecord); logf("[CRASH] registers: %s", g_crRegs);
@@ -2272,6 +2348,8 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
         }
         logf("[CRASH] GPU state: %s", g_gpuState);
     }
+    static char scState[320]; sc_state(scState, sizeof scState);
+    logf("[CRASH] picture output: %s", scState);
     sg_watch();                                          // a skip in the last 2 s is logged before the lines below
     if (g_sg) logf("[CRASH] game bug guard: %s, skipped %ld + %ld time(s) this session", g_sgState, g_sg->cntA, g_sg->cntB);
     else logf("[CRASH] game bug guard: %s", g_sgState);
@@ -2298,9 +2376,21 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
 #ifdef W3_CRASHTEST
     if (g_testCrash == 6) cpuOdd = code == EXCEPTION_ACCESS_VIOLATION;   // Ctrl+Alt+Shift+F6: raised outside witcher3.exe
 #endif
+    // Known crash 3: the game could not create its picture output and stopped itself (see "the picture output" above).
+    // Recognised by what happened, on every game version: a breakpoint inside witcher3.exe within 10 s after creating
+    // the swap chain failed, with no success since. If the watch came too late to see it, the player's report that
+    // showed this crash is recognised by its addresses, on that same game version (5.0.17) only: the game's GPU crash
+    // stop, reached from the error check right after the swap chain call. With the device gone it is known crash 0.
+    int scBad = code == EXCEPTION_BREAKPOINT && rva >= 0 && (ULONG_PTR)rva < imgSize && strncmp(g_gpuState, "REMOVED", 7)
+             && ((g_scLast < 0 && GetTickCount() - (DWORD)g_scLastT <= 10000)
+                 || (rva == 0x1F1EA43 && strstr(g_crStack, "witcher3.exe+0x1ED3C47 ")
+                     && ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->FileHeader.TimeDateStamp == W3_PATCH_502_TIMESTAMP));
+#ifdef W3_CRASHTEST
+    if (g_testCrash == 2) scBad = code == EXCEPTION_BREAKPOINT;          // Ctrl+Alt+Shift+F2: raised outside witcher3.exe
+#endif
     int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0
            : (g_sgKnown && code == EXCEPTION_ACCESS_VIOLATION && (rva == g_sgAF || rva == g_sgBF)) ? 1
-           : cpuOdd ? 2 : -1;
+           : cpuOdd ? 2 : scBad ? 3 : -1;
     // The verdict. Since 3.0.0 W3CrashFix no longer has the descriptor heap fix (game patch 5.02 has it), so the verdict
     // no longer says whether this is "the crash W3CrashFix fixes"; the one bug it guards against since 3.2.0 (the game
     // bug guard) is told by known crash 1 below. It says three things:
@@ -2315,7 +2405,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     //    "Modded" here: at least one in-game mod, or more than one DLL/ASI file besides the game's own and this mod
     //    (one such file is usually just the ASI loader this mod itself needs).
     //  - on a game older than patch 5.02: that the game should be updated first.
-    static char verdictBuf[3000], others[1100], drv[600];   // others: up to 320 for the files + the known-crash-1 advice
+    static char verdictBuf[3600], others[1100], drv[600];   // others: up to 320 for the files + the known-crash-1 advice
     others[0] = 0;
     int nOtherFiles = atoi(g_otherFiles);                        // "N: file, file" or "none (...)" / "not read yet" -> 0
 #ifdef W3_CRASHTEST
@@ -2358,9 +2448,10 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
                 snprintf(others + n, sizeof others - n, " W3CrashFix's game bug guard was off (GameBugGuard=0 in W3CrashFix.ini): turning it on "
                          "(GameBugGuard=1) is the next thing to try%s.", slot ? ", if it happens again also without W3PtSlotFix.asi for a test, since it sits on the way into the same game function" : "");
         }
-    } else if (g_crOthers[0] && ki == 2)
+    } else if (g_crOthers[0] && (ki == 2 || ki == 3))
         // 3.4.0 (pre-release check, 5 Dec 2026): known crash 2 points to the processor, so an add-on in the stack is
         // named without blaming it (the old sentence below said "most likely caused by another mod" next to "not a mod").
+        // Known crash 3 the same: why the picture output failed is not known, and its tips name add-ons as one thing to try.
         snprintf(others, sizeof others, " Also in the call stack: %s, which %s not part of the game or Windows (a mod, script extender, "
                  "overlay or other add-on). %s named here, not blamed: see the known crash below.", g_crOthers,
                  strchr(g_crOthers, ',') ? "are" : "is", strchr(g_crOthers, ',') ? "They are" : "It is");
@@ -2381,7 +2472,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
                  "overlay or other add-on). This crash is most likely caused by another mod or add-on, not by the game itself: "
                  "the place to ask is the author of %s.", g_crOthers, strchr(g_crOthers, ',') ? "are" : "is",
                  strchr(g_crOthers, ',') ? "those files" : "that file");
-    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && ki != 1 && ki != 2 && (g_modsFound > 0 || nOtherFiles > 1))
+    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && ki != 1 && ki != 2 && ki != 3 && (g_modsFound > 0 || nOtherFiles > 1))
         snprintf(others, sizeof others, " This game runs %d in-game mod(s) and %d other DLL or ASI file(s), so another mod or add-on is a likely "
                  "cause. W3CrashFix cannot tell which one. Does the crash also happen without them? If not, the authors of those mods are the ones to ask.",
                  g_modsFound, nOtherFiles);
@@ -2394,12 +2485,16 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
                  "driver itself, or something the game or a mod asked it to do. What may help: update the graphics driver, or, if the "
                  "crashes began after a driver update, go back to the version before it. Remove any overclock or undervolt of the graphics card.", g_crDriver);
     int stackKnown = ep->ContextRecord && strcmp(g_crStack, "not available");
-    snprintf(verdictBuf, sizeof verdictBuf, "%s%s%s%s",
+    // Stack overflow: what it is, in plain words. Which functions did it is in the call stack; why they did is not known.
+    const char *so = code != EXCEPTION_STACK_OVERFLOW ? "" :
+        " This was a stack overflow: a part of the game ran out of the memory it uses to keep track of which function called which. "
+        "That usually happens when functions keep calling each other without end. It has nothing to do with how much memory the PC has.";
+    snprintf(verdictBuf, sizeof verdictBuf, "%s%s%s%s%s",
              g_crOurs ? "W3CrashFix's own code is in the call stack of this crash, so it may be involved: please send this crash log."
              : stackKnown ? "There is no sign that W3CrashFix caused it: its own code is not at the crash address or in the call stack. "
                             "W3CrashFix only noticed the crash and saved this report."
              : "W3CrashFix only noticed the crash and saved this report.",
-             others, drv,
+             so, others, drv,
              g_oldGame ? " This game is older than patch 5.02. That patch fixes a crash in the game itself (the descriptor heap leak), "
                          "so please update the game first: we only look at crash reports from game version 5.02 or newer. "
                          "This report is still yours to use; only sending it to us is of no use: it is deleted without being analysed." : "");
@@ -2506,6 +2601,14 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
             "Update the BIOS of the motherboard.",
             "Check the processor's temperature while playing.",
             "Please send this crash log with the Send button: it helps to see how often this happens." } },
+        // Known crash 3 (Onno, 8 Dec 2026), see scBad above. What failed is known, why is not, and the text says so.
+        { "The game could not create its picture output (the \"swap chain\", which brings the game's picture to its window), so it "
+          "stopped itself. The game calls this a GPU crash, but W3CrashFix saw no sign that the graphics card dropped out. What failed is known, "
+          "why it failed is not: it can be the graphics driver, or another program or add-on that works on the game's picture.",
+          { "Restart the PC and start the game again.",
+            "Update the graphics driver, or, if this began after a driver update, go back to the version before it.",
+            "Try once without overlays, recording programs and add-ons such as ReShade.",
+            "Please send this crash log with the Send button: its \"Picture output\" line can show the error code." } },
     };
     // Known crash 1's second tip by what the guard was doing (3.4.0, pre-release check of 5 Dec 2026: the fixed
     // "Keep GameBugGuard=1 ... W3CrashFix then makes the game skip this read" was wrong when the guard was on, when
@@ -2582,6 +2685,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
              "Before the crash: %s\r\n"
              "Graphics card: %s\r\n"
              "GPU state: %s\r\n"
+             "Picture output: %s\r\n"
              "Game settings: %s\r\n"
              "Other DLL and ASI files: %s\r\n"
              "Descriptor heaps: %lld live + %lld sampler (peak %lld + %lld), %lld failed creations\r\n"
@@ -2589,7 +2693,7 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
              "Verdict: %s\r\n%s%s",
              g_oldGame ? "older than patch 5.02 (please update the game)" : "patch 5.02 or newer",
              (unsigned long)code, exc_name(code), detail, at, g_crRegs, g_crStack, g_crFiles,
-             (unsigned long)((GetTickCount() - g_t0) / 60000), evs, g_adapterName, g_gpuState, g_gameSettings, g_otherFiles,
+             (unsigned long)((GetTickCount() - g_t0) / 60000), evs, g_adapterName, g_gpuState, scState, g_gameSettings, g_otherFiles,
              g_live[0][1], g_live[1][1], g_peakSv[0], g_peakSv[1], g_failed,
              mem, verdict, knownLine, test);
 
@@ -2808,9 +2912,66 @@ static void crash_report(EXCEPTION_POINTERS *ep) {
     if (WaitForSingleObject(wt, 12000) != WAIT_OBJECT_0) logf("crash report: opening the windows took longer than 12 seconds - not waited for any longer");
     CloseHandle(wt);
 }
+// Stack overflow (Onno, 9 Dec 2026: "Yes, write it"). Up to 3.5.0 such a crash left one line in the activity log and no
+// report: the crashed thread has almost no stack left, and writing the report needs a lot of it. A player's game crashed
+// this way 23 s after its start, and nothing showed which functions were involved. Now a thread made at game start
+// (starting one needs stack too) sleeps until this happens, and writes the normal report while the crashed thread waits.
+// Safety on the crash path:
+//  - the crashed thread only fills in three variables, wakes the other one and waits; no text, no buffers.
+//  - it waits for a limited time. It may hold a lock the report needs (a stack overflow inside a memory allocation, for
+//    example); the report thread then gets stuck, and the game must still be able to end. A report takes at most about
+//    34 s (graphics card 1.5 s, crash dump 20 s, windows 12 s), so after 40 s it is not waited for any longer.
+static HANDLE g_soGo, g_soDone;
+static volatile LONG g_soReady;
+static EXCEPTION_POINTERS *volatile g_soEp;
+// The crash address, written before anything that can get stuck. In the test with the heap locked by the crashed thread,
+// the normal crash line never came: looking up the file's name (and the C runtime's printf on a new thread) can use the
+// heap. So this line is put together by hand: only the address, compared with where witcher3.exe is.
+static void so_first_line(void *address) {
+    static const char hex[] = "0123456789ABCDEF", tail[] = " - the crash report is written by another thread\r\n";
+    char b[160] = "stack overflow: at "; int n = 19;
+    ULONG_PTR a = (ULONG_PTR)address, base = (ULONG_PTR)g_base;
+    if (base && a >= base && a - base < ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->OptionalHeader.SizeOfImage) {
+        a -= base;
+        for (const char *p = "witcher3.exe+"; *p; p++) b[n++] = *p;
+    }
+    b[n++] = '0'; b[n++] = 'x';
+    int s = 60; while (s > 0 && !((a >> s) & 15)) s -= 4;
+    for (; s >= 0; s -= 4) b[n++] = hex[(a >> s) & 15];
+    for (const char *p = tail; *p; p++) b[n++] = *p;
+    if (g_log != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(g_log, b, (DWORD)n, &w, NULL); }
+}
+static DWORD WINAPI so_thread(LPVOID unused) {
+    (void)unused;
+    if (WaitForSingleObject(g_soGo, INFINITE) != WAIT_OBJECT_0) return 0;
+    so_first_line(g_soEp->ExceptionRecord->ExceptionAddress);
+    crash_report(g_soEp);
+    SetEvent(g_soDone);
+    return 0;
+}
+static void so_prepare(void) {
+    g_soGo = CreateEventW(NULL, FALSE, FALSE, NULL); g_soDone = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE t = g_soGo && g_soDone ? CreateThread(NULL, 0, so_thread, NULL, 0, NULL) : NULL;
+    if (!t) { logf("crash handler: the report thread for a stack overflow could not be started (%lu); such a crash will only leave a line in this log", GetLastError()); return; }
+    CloseHandle(t);
+    InterlockedExchange(&g_soReady, 1);
+}
+static __attribute__((noinline)) void so_hand_over(EXCEPTION_POINTERS *ep) {
+    static const char late[] = "!!!! CRASH: the report of this stack overflow was not finished within 40 s - not waited for any longer\r\n";
+    g_crTib = (NT_TIB *)NtCurrentTeb();
+    g_crTid = GetCurrentThreadId();
+    g_soEp = ep;
+    SetEvent(g_soGo);
+    if (WaitForSingleObject(g_soDone, 40000) != WAIT_OBJECT_0 && g_log != INVALID_HANDLE_VALUE) {
+        DWORD w; WriteFile(g_log, late, sizeof late - 1, &w, NULL);   // not with logf, which needs more stack
+    }
+}
 // Top-level filter: runs when nothing else handled the exception, i.e. the game is really crashing.
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
-    if (InterlockedExchange(&g_crashed, 1) == 0) crash_report(ep);
+    if (InterlockedExchange(&g_crashed, 1) == 0) {
+        if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW && g_soReady) so_hand_over(ep);
+        else crash_report(ep);
+    }
     return g_prevFilter ? g_prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;   // let the game's own crash reporter run too
 }
 // First notice of a serious-looking exception, before anyone had a chance to handle it. Only logs a line (at most
@@ -2858,11 +3019,17 @@ static void guard_filter(int quiet) {
 
 #ifdef W3_CRASHTEST
 // TEST BUILDS ONLY - never part of a release. Three key combinations crash the game on purpose, while the game window
-// is in front:  Ctrl+Alt+Shift+F5 = no crash: another mod's hook on the game bug guard (see there),
+// is in front:  Ctrl+Alt+Shift+F1 = a stack overflow,  Ctrl+Alt+Shift+F2 = no picture output (known crash 3),  Ctrl+Alt+Shift+F5 = no crash: another mod's hook on the game bug guard (see there),
 // Ctrl+Alt+Shift+F6 = the processor error (known crash 2),  Ctrl+Alt+Shift+F7 = plain crash inside the mod,  Ctrl+Alt+Shift+F9 = the GPU crash (the game's
 // graphics device removed, see below),  Ctrl+Alt+Shift+F12 = a call through an empty function pointer (see below).
 // Gone since 3.0.0, with the fix and the 5.0.16 addresses: F8 (the descriptor heap crash) and F10 / F11 (the two
 // renderer crashes at 5.0.16 addresses).
+static volatile int g_deepStop;                         // never set: so_deep calls itself until the stack is full
+static __attribute__((noinline)) int so_deep(unsigned n) {
+    volatile char b[200];
+    b[n % sizeof b] = (char)n;
+    return g_deepStop ? 0 : so_deep(n + 1) + b[n % sizeof b];
+}
 static DWORD WINAPI crash_keys(LPVOID unused) {
     (void)unused;
     for (;;) {
@@ -2871,6 +3038,21 @@ static DWORD WINAPI crash_keys(LPVOID unused) {
         if (fg) GetWindowThreadProcessId(fg, &pid);
         if (pid != GetCurrentProcessId()) continue;
         if (!(GetAsyncKeyState(VK_CONTROL) & 0x8000) || !(GetAsyncKeyState(VK_MENU) & 0x8000) || !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) continue;
+        // F1 (stack overflow): a real one, on this thread. The verdict names W3CrashFix's own code (expected in this test).
+        if ((GetAsyncKeyState(VK_F1) & 0x8000) && InterlockedCompareExchange(&g_testCrash, 1, 0) == 0) {
+            logf("TEST: Ctrl+Alt+Shift+F1 - a stack overflow inside the mod");
+            so_deep(0);
+        }
+        // F2 (known crash 3): the state a failed swap chain leaves behind is filled in, then a breakpoint is raised. The
+        // real one fails at game start, before any key works, so this key only shows the report. Raised from here, so the
+        // verdict names W3CrashFix's own code (expected in this test). build.ps1 tests the real watch with "crashswap".
+        if ((GetAsyncKeyState(VK_F2) & 0x8000) && InterlockedCompareExchange(&g_testCrash, 2, 0) == 0) {
+            logf("TEST: Ctrl+Alt+Shift+F2 - as if creating the swap chain had just failed with 0x887A0020");
+            InterlockedExchange(&g_scLastT, (LONG)GetTickCount());
+            InterlockedIncrement(&g_scFailed);
+            InterlockedExchange(&g_scLast, (LONG)0x887A0020);
+            RaiseException(EXCEPTION_BREAKPOINT, 0, 0, NULL);
+        }
         if (GetAsyncKeyState(VK_F7) & 0x8000) {
             logf("TEST: Ctrl+Alt+Shift+F7 - plain crash inside the mod");
             g_testCrash = 3;
@@ -3058,6 +3240,13 @@ static DWORD WINAPI init(LPVOID unused) {
         o_HeapRelease(heap);
     }
     logf("hooks installed: %s (device vtbl %p)", ok ? "yes" : "PARTIAL", (void *)dev->lpVtbl);
+    // The picture output (see there). All of Windows' factories share one function table, so the game's is covered too.
+    // Both references are kept on purpose, like the device's: the function table must outlive the hook.
+    IDXGIFactory2 *fac2 = NULL;
+    if (fac && SUCCEEDED(IDXGIFactory1_QueryInterface(fac, &IID_IDXGIFactory2, (void **)&fac2)) && fac2
+        && patch((void **)&fac2->lpVtbl->CreateSwapChainForHwnd, (void *)h_CreateSwapChainForHwnd, (void **)&o_CreateSwapChainForHwnd))
+        InterlockedExchange(&g_scWatched, 1);
+    else logf("picture output: not watched (the Windows function was not found or could not be changed)");
     // keep our device reference: it is the game's device and must outlive our hooks anyway
     guard_filter(0);
 
@@ -3518,10 +3707,11 @@ static void start_work(void) {
 #endif
     tl_install(strcmp(sgv, "0") != 0, tlTest);
     ol_install(strcmp(sgv, "0") != 0, olTest);
+    so_prepare();                                        // the report thread for a stack overflow, before the handler that uses it
     guard_filter(1);
     AddVectoredExceptionHandler(1, crash_notice);
 #ifdef W3_CRASHTEST
-    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer");
+    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F1 = stack overflow, F2 = no picture output, F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer");
     HANDLE k = CreateThread(NULL, 0, crash_keys, NULL, 0, NULL);
     if (k) CloseHandle(k);
 #endif
