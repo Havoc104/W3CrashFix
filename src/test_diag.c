@@ -229,6 +229,7 @@ int wmain(int argc, wchar_t **argv) {
         r.ExceptionInformation[0] = 8;                      // executing
         r.ExceptionInformation[1] = (ULONG_PTR)0x7FF600000000ULL;   // like a player's report: not where the program is
         for (int i = 0; i < times; i++) { rre(&r); Sleep(50); }
+        Sleep(1500);                                        // 3.7.0: time for the on-screen message to be shown and logged
         printf("crashcpu: did not crash\n");
         return 24;
     }

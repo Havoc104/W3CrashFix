@@ -6,10 +6,10 @@
 #                                                                          Nexus only accepts archives)
 #   .\build.ps1 -CrashTest  -> TEST BUILD with keys that crash the game on purpose (never for release; see w3crashfix.c)
 param([switch]$Package, [switch]$CrashTest, [switch]$WindowTest, [string]$Zig)
-#   .\build.ps1 -WindowTest -> after the normal tests, also tries the windows that open after a crash, outside the game:
-#                              the stand-in game crashes while one of its own windows is frozen. This OPENS a folder
-#                              window and the report page in your browser, so it is not part of the normal tests.
-#                              Run it whenever the code that handles windows after a crash has changed.
+#   .\build.ps1 -WindowTest -> after the normal tests, also tries the report page that opens after a crash, outside the
+#                              game: the stand-in game crashes while one of its own windows is frozen. This OPENS the
+#                              report page in your browser, so it is not part of the normal tests.
+#                              Run it whenever the code that handles the report page after a crash has changed.
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 [Environment]::CurrentDirectory = $PSScriptRoot   # .NET calls with a relative path use this one, not Set-Location's
@@ -143,6 +143,9 @@ if ($log -match 'game bug guard: on') { throw 'test_diag: the game bug guard pat
 # 3.4.0, the experimental slot limit: test builds run the real stubs on slots -1, 0, 1, 234861, 234862 and
 # 1902126784 (from a player's report), the limit on and off (see sg_stubtest in w3crashfix.c).
 if ($CrashTest -and $log -notmatch 'game bug guard: stub test passed') { throw "test_diag: the game bug guard's stub test did not pass: $([regex]::Match($log, 'game bug guard: stub test[^\r\n]*').Value)" }
+# 3.7.0, functions C to L (the game's method table): every stub on the same slots and 561156432 (a player's crash); a bad slot
+# must reach the game's function as -1 (its own "no slot"), counted (see tg_stubtest in w3crashfix.c).
+if ($CrashTest -and $log -notmatch 'game bug guard: table stub test passed') { throw "test_diag: the guard's stub test for functions C to L did not pass: $([regex]::Match($log, 'game bug guard: table stub test[^\r\n]*').Value)" }
 # 3.5.0, the texture list guard: not on the stand-in game (other code); test builds run its stub with room and when full.
 if ($log -notmatch 'texture list guard: not installed - the game''s code at witcher3\.exe\+0x1C9ADDC is not that of 5\.0\.17') { throw 'test_diag: the texture list guard did not refuse the stand-in game' }
 if ($log -match 'texture list guard: on') { throw 'test_diag: the texture list guard patched a game whose code is not that of 5.0.17' }
@@ -155,6 +158,7 @@ if ((IniVal "$t\W3CrashFix.ini" 'GameBugGuard') -ne '1') { throw 'test_diag: Gam
 # 3.5.0: the processor error retry is off by default, visible, and silent while off.
 if ((IniVal "$t\W3CrashFix.ini" 'CpuErrorRetry') -ne '0') { throw 'test_diag: CpuErrorRetry=0 was not written to W3CrashFix.ini (it must be visible and off by default)' }
 if ($log -match 'processor error retry') { throw 'test_diag: the log mentions the processor error retry although CpuErrorRetry=0' }
+if ($log -match 'on-screen message') { throw 'test_diag: the on-screen message was set up although CpuErrorRetry=0' }
 # 3.4.0: already after this FIRST start every setting line has its explanation (3.3.0 wrote GameBugGuard=1 after the
 # explanations were added, so a new W3CrashFix.ini lacked that note until the second start; Onno, 3 Dec 2026).
 $iniFirst = Get-Content "$t\W3CrashFix.ini" -Raw
@@ -172,6 +176,49 @@ if (([regex]::Matches($iniNew, '; GameBugGuard: ')).Count -ne 1 -or $iniNew.Cont
 if ($iniNew.Replace('GameBugGuard=0', 'GameBugGuard=1') -ne $iniFirst) { throw 'test_diag: replacing the GameBugGuard note changed something else in W3CrashFix.ini' }
 Set-Content "$t\W3CrashFix.ini" $iniFirst -Encoding ascii -NoNewline
 'Test passed: the GameBugGuard note of an earlier version is replaced once, its value stays'
+# 3.7.0: the CpuErrorRetry note of 3.5.0 to 3.6.0 is replaced once by the shorter one with the boss-fight example (Onno,
+# 10 Dec 2026); the value stays.
+$oldCpu = "; CpuErrorRetry: experimental. 0 = off (default). 1 = when the processor`r`n; reports an error that the game's code cannot cause.`r`n; Takes effect at the next game start.`r`n"
+$iniOld = [regex]::Replace($iniFirst, '(?s); CpuErrorRetry: .*?(?=CpuErrorRetry=)', $oldCpu).Replace('CpuErrorRetry=0', 'CpuErrorRetry=1')
+if (-not $iniOld.Contains($oldCpu + 'CpuErrorRetry=1')) { throw 'test_diag: could not make an old-style CpuErrorRetry note for the upgrade test' }
+Set-Content "$t\W3CrashFix.ini" $iniOld -Encoding ascii -NoNewline
+1..2 | ForEach-Object { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null }; $global:LASTEXITCODE = 0   # twice: replaced once only
+$iniNew = Get-Content "$t\W3CrashFix.ini" -Raw
+if (([regex]::Matches($iniNew, '; CpuErrorRetry: ')).Count -ne 1 -or $iniNew.Contains('0 = off (default). 1 = when the processor') -or -not $iniNew.Contains('finish a boss fight') -or $iniNew -notmatch '(?m)^CpuErrorRetry=1\r?$') { throw 'test_diag: the old CpuErrorRetry note was not replaced once, or its value changed' }
+if ($iniNew.Replace('CpuErrorRetry=1', 'CpuErrorRetry=0') -ne $iniFirst) { throw 'test_diag: replacing the CpuErrorRetry note changed something else in W3CrashFix.ini' }
+Set-Content "$t\W3CrashFix.ini" $iniFirst -Encoding ascii -NoNewline
+'Test passed: the CpuErrorRetry note of an earlier version is replaced once, its value stays'
+# 3.7.0: a blank line after each setting (Havoc, 12 Dec 2026), and the OpenReportPage note of 3.6.0 and older, which names
+# the folder window that is gone, is replaced. From an old-style file (no blank lines, old note) two starts must give
+# the same file as a new one, with the value kept.
+$nl = [regex]::Match($iniFirst, '(?m)^[^;\[\r\n][^=\r\n]*=[^\r\n]*\r?\n(?=[^\r\n])')
+if ($nl.Success) { throw "test_diag: W3CrashFix.ini has no blank line after $($nl.Value.Trim())" }
+$oldPage = "; OpenReportPage: 1 = after a crash the report page and a small folder`r`n; window open (default). 0 = nothing opens.`r`n; The crash log is saved either way.`r`n"
+$iniOld = [regex]::Replace($iniFirst, '(?s); OpenReportPage: .*?(?=OpenReportPage=)', $oldPage).Replace('OpenReportPage=1', 'OpenReportPage=0') -replace '(\r\n){2,}', "`r`n"
+if (-not $iniOld.Contains($oldPage + 'OpenReportPage=0')) { throw 'test_diag: could not make an old-style OpenReportPage note for the upgrade test' }
+Set-Content "$t\W3CrashFix.ini" $iniOld -Encoding ascii -NoNewline
+1..2 | ForEach-Object { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null }; $global:LASTEXITCODE = 0   # twice: no blank lines pile up
+$iniNew = Get-Content "$t\W3CrashFix.ini" -Raw
+if ($iniNew.Replace('OpenReportPage=0', 'OpenReportPage=1').TrimEnd() -ne $iniFirst.TrimEnd()) { throw 'test_diag: an old-style W3CrashFix.ini did not become the same as a new one (blank lines, OpenReportPage note)' }
+Set-Content "$t\W3CrashFix.ini" $iniFirst -Encoding ascii -NoNewline
+'Test passed: a blank line after each setting in W3CrashFix.ini, also in an older file, and the old OpenReportPage note is replaced'
+# 3.7.0: the explanations are wrapped wider (Havoc, 12 Dec 2026). A file with the narrow ones of 3.6.0 and older gets the
+# new ones, once, with every value kept: here all notes of the new file wrapped at 72, with two values changed.
+$narrow = foreach ($part in ($iniFirst.TrimEnd() -split '\r\n\r\n')) {
+    $cur = ';'
+    foreach ($l in ($part -split '\r\n')) {
+        if (-not $l.StartsWith(';')) { if ($cur -ne ';') { $cur; $cur = ';' }; $l; continue }
+        foreach ($w in ($l.Substring(1).Trim() -split ' ')) { if ($cur.Length + 1 + $w.Length -gt 72) { $cur; $cur = ';' }; $cur += " $w" }
+    }
+}
+$iniOld = (($narrow -join "`r`n") + "`r`n").Replace('GameBugGuard=1', 'GameBugGuard=0').Replace('OpenReportPage=1', 'OpenReportPage=0')
+if (@($iniOld -split '\r\n' | Where-Object { $_.Length -gt 80 }).Count -or $iniOld -eq $iniFirst) { throw 'test_diag: could not make an ini with narrow notes for the upgrade test' }
+Set-Content "$t\W3CrashFix.ini" $iniOld -Encoding ascii -NoNewline
+1..2 | ForEach-Object { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null }; $global:LASTEXITCODE = 0
+$iniNew = Get-Content "$t\W3CrashFix.ini" -Raw
+if ($iniNew.Replace('GameBugGuard=0', 'GameBugGuard=1').Replace('OpenReportPage=0', 'OpenReportPage=1').TrimEnd() -ne $iniFirst.TrimEnd()) { throw 'test_diag: an ini with narrow notes did not become the same as a new one' }
+Set-Content "$t\W3CrashFix.ini" $iniFirst -Encoding ascii -NoNewline
+'Test passed: the narrow explanations of earlier versions are replaced by the wider ones, all values stay'
 if ($code -eq 0) {
     if ($log -notmatch 'caller=witcher3\.exe\+0x[0-9A-F]+') { throw 'test_diag: heap caller was not named' }
     if ($log -notmatch 'driver: \d+\.\d+\.\d+\.\d+') { throw 'test_diag: the graphics driver version was not logged (2.0.0)' }
@@ -191,8 +238,8 @@ if ($code -eq 0) {
     & "$ngx\witcher3.exe" "$PWD\$ngx\W3CrashFix.asi" heap | Out-Null
     $log2 = if (Test-Path "$ngx\W3CrashFix.activity.log") { Get-Content "$ngx\W3CrashFix.activity.log" -Raw } else { '' }
     if ($log2 -notmatch 'caller=dlssg\\witcher3\.exe\+0x[0-9A-F]+') { throw 'test_diag: feature folder missing from the caller name' }
-    # Crash report: the same program crashes on purpose. OpenReportPage=0 keeps the report page and the folder window
-    # from opening here. The setting is given the old way, as an empty W3CrashFix.noreport: the mod must take that
+    # Crash report: the same program crashes on purpose. OpenReportPage=0 keeps the report page from opening here.
+    # The setting is given the old way, as an empty W3CrashFix.noreport: the mod must take that
     # over into W3CrashFix.ini and remove the file.
     # The crash log has a folder of its own, with nothing else in it. One left in the old place by an earlier version must go.
     $clf = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
@@ -298,22 +345,23 @@ if ($code -eq 0) {
     if (-not $cl.Contains("Report id: $rid")) { throw 'test_diag: the crash summary does not show the report id from W3CrashFix.ini' }
     # 2.1.0: every setting has its explanation, exactly once (also after several game starts), right above its line.
     $iniAll = Get-Content "$t\W3CrashFix.ini" -Raw
+    $iniFlat = $iniAll -replace '\r?\n; ', ' '   # each explanation on one line: where it wraps does not matter here
     foreach ($s in @(@('GpuCrashDetails', 'Takes effect at the next game start\.'), @('CrashDump', 'Takes effect at the next game start\.'), @('OpenReportPage', 'The crash log is saved either way\.'), @('GameBugGuard', 'Takes effect at the next game start\.'), @('DefaultsSet', 'applied, so it never undoes your own choices\. Leave it as it is\.'))) {
-        if (([regex]::Matches($iniAll, "; $($s[0]): ")).Count -ne 1 -or $iniAll -notmatch "$($s[1])\r?\n$($s[0])=") { throw "test_diag: W3CrashFix.ini lacks the explanation above $($s[0])= (or has it twice)" }
+        if (([regex]::Matches($iniAll, "; $($s[0]): ")).Count -ne 1 -or $iniFlat -notmatch "$($s[1])\r?\n$($s[0])=") { throw "test_diag: W3CrashFix.ini lacks the explanation above $($s[0])= (or has it twice)" }
     }
     # UnknownCrashPending is only written after an unknown crash, so this check runs only when the line exists.
-    if ($iniAll -match '(?m)^UnknownCrashPending=' -and (([regex]::Matches($iniAll, '; UnknownCrashPending: ')).Count -ne 1 -or $iniAll -notmatch "The mod sets it back to 0\. Leave it as it is\.\r?\nUnknownCrashPending=")) { throw "test_diag: W3CrashFix.ini lacks the explanation above UnknownCrashPending= (or has it twice)" }
-    # No line of the settings file is longer than 80 characters (it must read well in Notepad without word wrap).
-    $long = @(($iniAll -split "`r?`n") | Where-Object { $_.Length -gt 80 })
-    if ($long.Count) { throw "test_diag: W3CrashFix.ini has line(s) longer than 80 characters: $($long[0])" }
+    if ($iniAll -match '(?m)^UnknownCrashPending=' -and (([regex]::Matches($iniAll, '; UnknownCrashPending: ')).Count -ne 1 -or $iniFlat -notmatch "The mod sets it back to 0\. Leave it as it is\.\r?\nUnknownCrashPending=")) { throw "test_diag: W3CrashFix.ini lacks the explanation above UnknownCrashPending= (or has it twice)" }
+    # No line of the settings file is longer than 98 characters (it must read well in Notepad without word wrap; 80 until 3.7.0).
+    $long = @(($iniAll -split "`r?`n") | Where-Object { $_.Length -gt 98 })
+    if ($long.Count) { throw "test_diag: W3CrashFix.ini has line(s) longer than 98 characters: $($long[0])" }
     if ($iniAll -match '(?m)^LicenseAccepted=' -and ([regex]::Matches($iniAll, '; LicenseAccepted: ')).Count -ne 1) { throw 'test_diag: W3CrashFix.ini lacks the explanation above LicenseAccepted= (or has it twice)' }
-    # The report page: one button, to the upload page; the folder link; nothing left of the two old buttons.
-    foreach ($need in 'Send the crash log', 'u.pcloud.com/#/puplink?code=', 'A small folder window has opened in the lower right corner that holds only this file', "Copy the file's path", 'W3CrashFix crash report\W3CrashFix.crash.log" onclick="cp(this)"', 'Files are uploaded!', 'Why use my browser?', 'The mod itself never connects to the internet') {
+    # The report page: one button, to the upload page; the crash log's folder is named; nothing left of the two old buttons.
+    foreach ($need in 'Send the crash log', 'u.pcloud.com/#/puplink?code=', 'The folder stays on your PC until the game crashes again', "Copy the folder's path", 'W3CrashFix crash report" onclick="cp(this)"', 'Files are uploaded!', 'Why use my browser?', 'The mod itself never connects to the internet') {
         if (-not $rp.Contains($need)) { throw "test_diag: report page lacks '$need'" }
     }
     if (([regex]::Matches($rp, '<script')).Count -ne 1) { throw 'test_diag: the report page must hold exactly one script (the copy button)' }
-    # 1.6.1: the Send button copies the crash log's path as well, and the steps say where to paste it.
-    foreach ($need in 'W3CrashFix crash report\W3CrashFix.crash.log" onclick="cp(this)">Send the crash log</a>', 'Click Here to Add Files', 'press Ctrl+V and then Enter', 'id="c"') {
+    # 1.6.1: the Send button copies the path as well, and the steps say where to paste it.
+    foreach ($need in 'W3CrashFix crash report" onclick="cp(this)">Send the crash log</a>', 'Click Here to Add Files', 'press Ctrl+V and then Enter', 'id="c"') {
         if (-not $rp.Contains($need)) { throw "test_diag: report page lacks '$need'" }
     }
     if (([regex]::Matches($rp, 'onclick="cp\(this\)"')).Count -ne 2) { throw 'test_diag: both the Send button and the small button must copy the path' }
@@ -364,6 +412,8 @@ if ($code -eq 0) {
     }
     $modLine = ($cl -split "`r?`n" | Where-Object { $_ -like 'In-game mods*' } | Select-Object -First 1)
     if ($modLine -notlike 'In-game mods (153): *') { throw "test_diag: the summary's mods line does not start with 'In-game mods (153): '" }
+    # 3.7.0: with in-game mods as the likely cause, the verdict says how to find the one (switch off half, repeat).
+    if (-not $cl.Contains('To find out which one: switch off half of your mods and play.')) { throw 'test_diag: with in-game mods, the verdict does not say how to find the mod' }
     if ($modLine -match 'dlc7|bob') { throw "test_diag: the game's own add-on folders were named as mods ($modLine)" }
     if ($modLine -match '\bbin\b|W3CrashFix-docs') { throw "test_diag: folders without a content folder were counted as mods ($modLine)" }
     if (-not (Get-Content "$t\W3CrashFix.activity.log" -Raw).Contains('mods: not counted (no "content" folder inside, so the game does not load them as mods): DLC\bin, DLC\W3CrashFix-docs')) { throw 'test_diag: the log does not name the folders that were not counted as mods' }
@@ -407,6 +457,9 @@ if ($code -eq 0) {
     $rl = Get-Content "$t\W3CrashFix.activity.log" -Raw
     if (-not $rl.Contains('processor error retry: on (CpuErrorRetry=1 in W3CrashFix.ini, experimental)')) { throw 'test_diag: retry: the log does not say that the retry is on' }
     if ($rl -notmatch 'processor error retry: the processor reported an error at witcher3\.exe\+0x[0-9A-F]+ \(executing address 0x7FF600000000\) - retried, 1 of 3 this session') { throw 'test_diag: retry: the retry was not logged' }
+    # 3.7.0, the on-screen message (Onno, 10 Dec 2026: "we better hook it"): shown after the retry, without taking the
+    # window in front away.
+    if ($rl -notmatch 'on-screen message: shown for 12 s \(\d+x\d+ at -?\d+,-?\d+\), retry 1 of 3; the window in front stayed in front') { throw "test_diag: retry: the on-screen message was not shown, or it changed the window in front: $([regex]::Match($rl, 'on-screen message:[^\r\n]*').Value)" }
     & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashcpu4 | Out-Null; Clear-DumpOffer $t
     $global:LASTEXITCODE = 0
     $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
@@ -521,6 +574,47 @@ END
     $clB = CrashAddon '1.4.5.0'
     if ($clB -notmatch 'Files in the call stack: [^\r\n]*tw3se\.dll 1\.4\.5\.0') { throw 'test_diag: with tw3se.dll 1.4.5.0 the crash log does not list "tw3se.dll 1.4.5.0" in the call stack' }
     if ($clB -match 'The script extender tw3se\.dll 1\.4\.4\.0 is in the call stack') { throw 'test_diag: with tw3se.dll 1.4.5.0 the verdict carries the add-on hint (it must not - only the exact version in the table)' }
+    # 3.7.0, the texts of a graphics card drop-out: the test build's W3CF_TEST_GPU makes the report say that the card
+    # dropped out with that code, with 3 failed heap creations, 2 of them after it. Without it neither text is there.
+    if ($CrashTest) {
+        $gpuTexts = [ordered]@{
+            '0x887A0001' = 'INVALID_CALL: the game or an add-on sent a request that isn''t allowed'
+            '0x887A002B' = 'ACCESS_DENIED: something used graphics data it had no access to'
+            '0x887A0006' = 'DEVICE_HUNG: the GPU took too long on a task and Windows reset the driver'
+            '0x887A00FF' = 'another reason'
+            ''           = ''
+        }
+        foreach ($gc in $gpuTexts.Keys) {
+            Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+            if ($gc) { $env:W3CF_TEST_GPU = $gc }
+            try { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null } finally { Remove-Item Env:W3CF_TEST_GPU -ErrorAction SilentlyContinue }
+            $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+            $f = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
+            if (-not (Test-Path $f)) { throw "test_diag: GPU reason '$gc': no crash log" }
+            $c = Get-Content $f -Raw
+            $note = $c.Contains('3 failed creations (2 after the graphics card dropped out: these can be a result of the drop-out)')
+            if ($gc -and -not $c.Contains("GPU state: REMOVED, reason $gc ($($gpuTexts[$gc]))")) { throw "test_diag: GPU reason ${gc}: the GPU state line lacks '$($gpuTexts[$gc])'" }
+            if ($gc -and -not $note) { throw "test_diag: GPU reason ${gc}: the failed creations are not marked as a possible result of the drop-out" }
+            if (-not $gc -and $c.Contains('a result of the drop-out')) { throw 'test_diag: failed creations are marked although the graphics card did not drop out' }
+        }
+        # Known crash 0 (a breakpoint in the game with the card gone): after INVALID_CALL and ACCESS_DENIED the advice must
+        # not call it a driver or hardware matter; after DEVICE_HUNG it must. In the crash log and on the report page.
+        foreach ($gc in '0x887A0001', '0x887A002B', '0x887A0006') {
+            Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+            $env:W3CF_TEST_GPU = $gc
+            try { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashswapok | Out-Null } finally { Remove-Item Env:W3CF_TEST_GPU -ErrorAction SilentlyContinue }
+            $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+            foreach ($f in "$t\W3CrashFix crash report\W3CrashFix.crash.log", "$t\W3CrashFix-report.html") {
+                if (-not (Test-Path $f)) { throw "test_diag: drop-out advice ${gc}: $f is missing" }
+                $c = Get-Content $f -Raw
+                $hw = $c.Contains('a matter of the graphics driver or the hardware')
+                $req = $c.Contains('a request to the graphics card was not allowed') -and $c.Contains('Play once without mods and without add-ons')
+                if ($gc -eq '0x887A0006') { if (-not $hw -or $req) { throw "test_diag: drop-out advice ${gc}: the driver or hardware advice is missing in $f" } }
+                elseif ($hw -or -not $req) { throw "test_diag: drop-out advice ${gc}: wrong advice in $f" }
+            }
+        }
+        'Test passed: the reasons of a graphics card drop-out, the advice that fits them, and failed heap creations after it'
+    }
     # 3.4.0, known crash 1 with W3PtSlotFix.asi in the call stack (Onno, 4 Dec 2026: "it should be named. Not
     # necessarily as a culprit"): the same test add-on under that name. The stand-in game has none of the game's code,
     # so the test build's W3CF_TEST_KNOWN1 makes the crash count as known crash 1, with three states of the guard.
@@ -660,7 +754,7 @@ END
         # for that session only and leave W3CrashFix.ini as it is, without a notice; test builds use it (tested above).
         foreach ($res in @("nxs_104Havoc_Havoc104_git_$rid", "hAvOc_$rid", "$($rid)-xhavocx")) {
             $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
-            Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=$res") -Encoding ascii -NoNewline
+            Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=$res" -replace '(?m)^; ReportId: [^\r\n]*', '; ReportId: an explanation of an earlier version') -Encoding ascii -NoNewline
             Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
             & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
             $global:LASTEXITCODE = 0
@@ -668,6 +762,9 @@ END
             if ((IniVal "$t\W3CrashFix.ini" 'ReportId') -ne $res) { throw "test_diag: a released version changed the reserved ReportId=$res in W3CrashFix.ini" }
             if ($cl -notmatch 'Report id: [0-9A-F]{16}\r?\n') { throw "test_diag: a released version used the reserved id $res (or no random one)" }
             if ((Get-Content "$t\W3CrashFix.ini" -Raw).Contains('; The ReportId you entered')) { throw "test_diag: a released version wrote a notice about the reserved id $res" }
+            # 3.7.0: the explanation of an earlier version is replaced here too (the first 3.7.0 build only took it out).
+            $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
+            if (([regex]::Matches($iniText, '; ReportId: ')).Count -ne 1 -or $iniText.Contains('an explanation of an earlier version') -or $iniText -notmatch "; Anything else is replaced by a new random id\.\r?\nReportId=$res") { throw "test_diag: with the reserved id $res the explanation above ReportId= is missing, old or there twice" }
         }
         $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
         Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=Ciri_$now") -Encoding ascii -NoNewline
@@ -774,13 +871,13 @@ if ($left.Count) { throw "uninstall test: Uninstall left traces behind: $($left 
 Remove-Item $u -Recurse -Force
 'Test passed: Uninstall leaves no traces'
 
-# The windows after a crash, outside the game (see -WindowTest at the top). The stand-in game crashes while one of its
-# own windows is frozen; the mod must open the folder window and the report page and then let the program end. If the
+# The report page after a crash, outside the game (see -WindowTest at the top). The stand-in game crashes while one of
+# its own windows is frozen; the mod must open the report page and then let the program end. If the
 # program is still there after 30 seconds, the mod is waiting for something it must never wait for.
 if ($WindowTest) { foreach ($wa in 'crashwin', 'crashdeepwin') {   # a plain crash, then a stack overflow (9 Dec 2026)
     # Onno, 20 Nov 2026: "if you open windows and tabs during building, could you close them when you're done?" The test
-    # opens a folder window on build\test\window\... and the report page in the default browser; both are closed again
-    # at the end. The folder window is found by its folder; the browser tab as the active report-page tab right after
+    # opens the report page in the default browser; it is closed again
+    # at the end. The browser tab is the active report-page tab right after
     # the test (see the clean-up below).
     $browsers = 'chrome', 'msedge', 'firefox', 'brave', 'opera'
     function Get-ReportTabWindows { @(Get-Process $browsers -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'W3CrashFix crash report*' }) }
@@ -796,27 +893,24 @@ if ($WindowTest) { foreach ($wa in 'crashwin', 'crashdeepwin') {   # a plain cra
     if ($ended -and $proc.ExitCode -eq 9) { throw 'window test: the frozen stand-in window was not visible, so the test proves nothing' }
     if (-not $ended) { Stop-Process -Id $proc.Id -Force; throw 'window test: the stand-in game was still there 30 seconds after its crash - the mod hangs in its crash handling' }
     $wl = Get-Content "$wt\W3CrashFix.activity.log" -Raw
-    foreach ($need in $(if ($wa -eq 'crashwin') { '!!!! CRASH: exception 0xC0000005' } else { '!!!! CRASH: exception 0xC00000FD' }), 'crash report: opened the folder', 'crash report: saved and opened W3CrashFix-report.html', 'always on top: ') {
+    foreach ($need in $(if ($wa -eq 'crashwin') { '!!!! CRASH: exception 0xC0000005' } else { '!!!! CRASH: exception 0xC00000FD' }), 'crash report: page opened; the folder path is copied by its Send button', 'crash report: saved and opened W3CrashFix-report.html') {
         if (-not $wl.Contains($need)) { throw "window test: the log lacks '$need'" }
     }
-    if ($wl.Contains('took longer than 12 seconds')) { throw 'window test: opening the windows ran into the 12-second limit' }
+    if ($wl.Contains('took longer than 12 seconds')) { throw 'window test: opening the page ran into the 12-second limit' }
+    if ($wl.Contains('its browser window was not found')) { throw 'window test: the browser window was not found; the test proves nothing' }
     "Window test passed ($wa): with a frozen window of its own, the stand-in game ended by itself after its crash. Log lines:"
     ($wl -split "`r?`n" | Where-Object { $_ -match 'crash report:' }) | ForEach-Object { '  ' + $_ }
     # Clean up what the test opened.
-    $full = (Resolve-Path $wt).Path; $closed = @()
-    try {
-        $sh = New-Object -ComObject Shell.Application
-        foreach ($w in @($sh.Windows())) {
-            $p = $null; try { $p = $w.Document.Folder.Self.Path } catch {}
-            if ($p -and $p.StartsWith($full, [StringComparison]::OrdinalIgnoreCase)) { $w.Quit(); $closed += 'the folder window' }
-        }
-    } catch {}
+    $closed = @()
     # The test's page opens as a new tab, and a new tab is the active one, so the browser window's title shows it.
     # Only that one active tab is closed (Ctrl+W once), even if an older report page is open in another tab
     # (Onno, 20 Nov 2026: "you didn't close the chrome tab that you opened during building").
     $ws = New-Object -ComObject WScript.Shell
     $b = Get-ReportTabWindows | Select-Object -First 1
     if ($b -and $ws.AppActivate($b.Id)) { Start-Sleep -Milliseconds 300; $ws.SendKeys('^w'); $closed += "the report page tab ($($b.ProcessName))" }
+    # Windows may refuse to bring the browser to the front from a background program; then Ctrl+W would not reach it.
+    # Say so plainly instead of leaving the tab open without a word (Onno, 11 Dec 2026: "you left some tabs open in chrome").
+    elseif ($b) { "WARNING: the report page tab of this window test is still open in $($b.ProcessName) (Windows did not let the build bring it to the front): close it by hand" }
     # A browser that was not running before the test was started by it: close it the normal way (its windows get
     # the close message, as when you click X), so nothing of the test stays open.
     Start-Sleep -Milliseconds 800
@@ -837,7 +931,7 @@ if (-not $CrashTest -and (Select-String -Path build\W3CrashFix.asi, build\dinput
 foreach ($f in 'build\W3CrashFix.asi', 'build\dinput8.dll') {
     if (-not (Select-String -Path $f -Pattern 'license: asking the user' -Encoding ascii -Quiet)) { throw "The license dialog is missing from $f." }
 }
-if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F1, F2, F6, F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard with slot 0, F3 / F4 with a slot far too large, F5 plays another mod hooking it). Do not release it.' }
+if ($CrashTest) { 'NOTE: this is a CRASH-TEST BUILD (Ctrl+Alt+Shift+F1, F2, F6, F7, F8, F9 and F12 crash the game; F10 / F11 test the game bug guard with slot 0, F3 / F4 with a slot far too large, F5 plays another mod hooking it, Insert calls function C through the game''s own method table with slot 0). Do not release it.' }
 
 if ($Package) {
     $ver = (Select-String src\w3crashfix.c -Pattern '#define W3CF_VERSION "(.+)"').Matches[0].Groups[1].Value
