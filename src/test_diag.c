@@ -127,6 +127,99 @@ static __attribute__((noinline)) int deep(unsigned n) {
     return g_deepStop ? 0 : deep(n + 1) + b[n % sizeof b];
 }
 
+// One request for more stack than there is (argument "crashbig"): the game's way of doing it. The second function is a copy
+// of the stack check in the game's exe (the compiler's __chkstk, 5.0.17 at +0x1A5BE40); the stand-in's own compiler has
+// another one. The mod recognises the crash by its code and registers, so both must be the same as in the game.
+__asm__(
+    ".text\n"
+    ".seh_proc game_chkstk\n" "game_chkstk:\n"
+    "  subq $16, %rsp\n" ".seh_stackalloc 16\n" ".seh_endprologue\n"
+    "  movq %r10, (%rsp)\n" "  movq %r11, 8(%rsp)\n"
+    "  xorq %r11, %r11\n" "  leaq 24(%rsp), %r10\n" "  subq %rax, %r10\n" "  cmovbq %r11, %r10\n"
+    "  movq %gs:0x10, %r11\n" "  cmpq %r11, %r10\n" "  jae 2f\n" "  andw $0xf000, %r10w\n"
+    "1: leaq -4096(%r11), %r11\n" "  movb $0, (%r11)\n" "  cmpq %r11, %r10\n" "  jne 1b\n"
+    "2: movq (%rsp), %r10\n" "  movq 8(%rsp), %r11\n" "  addq $16, %rsp\n" "  retq\n"
+    ".seh_endproc\n"
+    ".globl big_request\n"
+    ".seh_proc big_request\n" "big_request:\n"
+    "  subq $40, %rsp\n" ".seh_stackalloc 40\n" ".seh_endprologue\n"
+    "  movq %rcx, %rax\n" "  callq game_chkstk\n" "  addq $40, %rsp\n" "  retq\n"
+    ".seh_endproc\n");
+void big_request(unsigned long long bytes);
+
+// For "crashcpu2" (task 31, the second form of the processor error, a player's log, 12 Dec 2026): raise an access
+// violation "writing address 0x1" whose crash address is a register<->register instruction that cannot touch memory.
+// RtlRaiseException sets the crash address to its caller's next instruction, so this puts exactly the bytes
+// 31 C0 (XOR EAX, EAX) there: call *RtlRaiseException(record), then 31 C0. cpu_no_memory(crash address) then sees
+// the list opcode 31 with a ModRM byte of C0 (both operands registers) and recognises it. The record and the
+// RtlRaiseException pointer come in as the first and second argument (Windows x64: %rcx and %rdx). Like big_request
+// it reserves 32 bytes of shadow space (the x64 caller must leave room for the four register arguments) plus 8 bytes
+// to keep the stack 16-byte aligned at the call, and carries the .seh_ unwind data because it calls a function.
+__asm__(
+    ".text\n"
+    ".globl raise_form2\n"
+    ".seh_proc raise_form2\n" "raise_form2:\n"
+    "  subq $40, %rsp\n" ".seh_stackalloc 40\n" ".seh_endprologue\n"
+    "  callq *%rdx\n"          // RtlRaiseException(record): record still in %rcx, the function in %rdx
+    "  .byte 0x31, 0xC0\n"     // XOR EAX, EAX - no memory operand. This instruction is the crash address.
+    "  addq $40, %rsp\n" "  retq\n"
+    ".seh_endproc\n"
+);
+void raise_form2(EXCEPTION_RECORD *r, void (WINAPI *rre)(EXCEPTION_RECORD *));
+
+// For "crashcpu2neg" (task 31, the case the mod MUST NOT recognise): the same crafted "writing address 0x1" as
+// raise_form2, but the bytes at the crash address are 89 01 (MOV [ECX], EAX - a memory write, ModRM byte 01,
+// Mod = 00). Opcode 89 (mov) IS on cpu_no_memory's list, so the list check passes; the refusal comes only from the
+// ModRM check: byte 01 is below C0 (one side is a memory operand), so it may touch memory and it is not form 2. That
+// is exactly the C0 border: the list says yes, only the ModRM check says no. Same shape as raise_form2 (shadow space,
+// .seh_ data, the call); only the crash-address bytes differ.
+__asm__(
+    ".text\n"
+    ".globl raise_neg\n"
+    ".seh_proc raise_neg\n" "raise_neg:\n"
+    "  subq $40, %rsp\n" ".seh_stackalloc 40\n" ".seh_endprologue\n"
+    "  callq *%rdx\n"          // RtlRaiseException(record): record still in %rcx, the function in %rdx
+    "  .byte 0x89, 0x01\n"     // MOV [ECX], EAX - a memory write (ModRM 01, Mod 00). This instruction is the crash address.
+    "  addq $40, %rsp\n" "  retq\n"
+    ".seh_endproc\n"
+);
+void raise_neg(EXCEPTION_RECORD *r, void (WINAPI *rre)(EXCEPTION_RECORD *));
+
+// Task 33: the game's way of taking our top-level filter's place. The stand-in installs a foreign filter over the
+// mod's (SetUnhandledExceptionFilter is process-wide), waits a few seconds - a gap the old code's 30 s check could
+// not reach but the new 2 s check closes - then crashes. With the old code the foreign filter is in front at crash
+// time, so the crash reaches it, not the mod, and no report is made. With the new code the 2 s check has put the
+// mod's filter back in front, and the mod's report is made. The foreign filter swallows the crash (it stands in for
+// the game's own reporter, which is exactly why a crash between the checks left nothing for us).
+// A top-level filter returns a LONG (EXCEPTION_EXECUTE_HANDLER / CONTINUE_SEARCH), like crash_filter in the mod.
+static LONG WINAPI foreign_filter(EXCEPTION_POINTERS *ep) {
+    (void)ep;
+    TerminateProcess(GetCurrentProcess(), 55);   // like a game's own crash reporter: handle it, then end. The mod's filter never runs.
+    return EXCEPTION_EXECUTE_HANDLER;            // not reached
+}
+static void install_foreign(void) {
+    SetUnhandledExceptionFilter(foreign_filter);   // the foreign one is now in front of the mod's
+}
+// Task 33 r2 (case a, the re-entry the old code could loop in): a game handler that, like the real game, SAVED our
+// top-level filter (g_callingSaved, taken when it replaced ours) and calls it back when it gets the crash, then acts
+// on the answer the way a real reporter does: "nothing to add" (EXCEPTION_CONTINUE_SEARCH) means the game's own
+// reporter still runs (it ends the process with 57); "handled" (EXCEPTION_EXECUTE_HANDLER) means the mod claimed it,
+// so the game's reporter does not run (it ends with 59). build.ps1 checks for 57.
+//   Round 2 (now g_inPrevThis, a per-thread flag, since round 3): the mod's re-entry sees it (we are inside its own
+//   hand-off) and answers "nothing to add" -> 57 (pass).
+//   Round 1: the mod's re-entry answers "handled" -> 59 (fail on 57). Round 0: the mod re-ran this handler, which
+//   re-called the mod's, and so on - a loop ending in a stack overflow, not 57 (fail).
+static LPTOP_LEVEL_EXCEPTION_FILTER g_callingSaved = NULL;
+static LONG WINAPI callingback_filter(EXCEPTION_POINTERS *ep) {
+    LONG r = g_callingSaved ? g_callingSaved(ep) : EXCEPTION_EXECUTE_HANDLER;   // the mod's filter (saved, like the game) gets the crash first
+    if (r == EXCEPTION_CONTINUE_SEARCH) TerminateProcess(GetCurrentProcess(), 57);   // "nothing to add": the game's own reporter runs and ends the process
+    TerminateProcess(GetCurrentProcess(), 59);                                       // "handled" (round 1): the game's reporter does not run
+    return EXCEPTION_EXECUTE_HANDLER;                                                 // not reached
+}
+static void install_callingback(void) {
+    g_callingSaved = SetUnhandledExceptionFilter(callingback_filter);   // the foreign one is now in front of the mod's, and it keeps the mod's (like the game)
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2) { puts("usage: witcher3.exe <path to W3CrashFix.asi or dinput8.dll>"); return 2; }
     volatile const unsigned char *keep[] = {pad0, f_ensure, f_forcenew, f_invalidate, f_createpage, f_vecgrow, area}; (void)keep;
@@ -233,6 +326,65 @@ int wmain(int argc, wchar_t **argv) {
         printf("crashcpu: did not crash\n");
         return 24;
     }
+    // Argument "crashcpu2" (task 31, the second form of the processor error, the case the mod MUST recognise):
+    // an access violation "writing address 0x1" whose crash address is a register<->register instruction that
+    // cannot touch memory (XOR EAX, EAX). cpu_no_memory sees opcode 31 + ModRM C0 and names it known crash 2.
+    if (argc > 2 && !wcscmp(argv[2], L"crashcpu2")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(200);
+        void (WINAPI *rre)(EXCEPTION_RECORD *) = (void (WINAPI *)(EXCEPTION_RECORD *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlRaiseException");
+        if (!rre) { printf("crashcpu2: RtlRaiseException not found\n"); return 23; }
+        EXCEPTION_RECORD r = {0};
+        r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        r.NumberParameters = 2;
+        r.ExceptionInformation[0] = 1;                      // writing (the player's report said "writing")
+        r.ExceptionInformation[1] = (ULONG_PTR)1;          // the player's report said "address 0x1"
+        raise_form2(&r, rre);
+        Sleep(1500);                                        // time for the report to be written and logged
+        printf("crashcpu2: did not crash\n");
+        return 24;
+    }
+    // Argument "crashcpu2neg" (task 31, the case the mod MUST NOT recognise): the same crafted "writing address 0x1"
+    // as "crashcpu2", but the bytes at the crash address are 89 01 (MOV [ECX], EAX, a memory write). Opcode 89 (mov)
+    // IS on cpu_no_memory's list, so the list check passes; the refusal comes only from the ModRM check: byte 01 has
+    // Mod = 00 (one side is a memory operand), so it may touch memory and it is not form 2. That is exactly the C0
+    // border: the list says yes, only the ModRM check says no.
+    if (argc > 2 && !wcscmp(argv[2], L"crashcpu2neg")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(200);
+        void (WINAPI *rre)(EXCEPTION_RECORD *) = (void (WINAPI *)(EXCEPTION_RECORD *))(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlRaiseException");
+        if (!rre) { printf("crashcpu2neg: RtlRaiseException not found\n"); return 23; }
+        EXCEPTION_RECORD r = {0};
+        r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        r.NumberParameters = 2;
+        r.ExceptionInformation[0] = 1;                      // writing (the same "writing address 0x1" as the player's report)
+        r.ExceptionInformation[1] = (ULONG_PTR)1;          // the same "address 0x1"
+        raise_neg(&r, rre);
+        Sleep(1500);                                        // time for the report to be written and logged
+        printf("crashcpu2neg: did not crash\n");
+        return 24;
+    }
+    // Argument "crashlog" (task 31, part 2, a player's log, 12 Dec 2026): reproduce the two-game condition inside one stand-in.
+    // The stand-in's mod wrote its session header to W3CrashFix.activity.log. Before crashing, the stand-in renames
+    // that file (exactly as a second game start does in DllMain) and starts a fresh W3CrashFix.activity.log with a
+    // marker line, so the NAME now points at the marker file - but the mod's handle still points at the stand-in's
+    // own file. The crash report must hold the STAND-IN's own lines (its header), read through the handle, and must
+    // NOT hold the marker. If it read by name it would pick up the marker, and the test fails.
+    if (argc > 2 && !wcscmp(argv[2], L"crashlog")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(400);                                        // the mod has written its "==== ... loaded" header by now
+        wchar_t dir[MAX_PATH]; lstrcpyW(dir, argv[1]); wchar_t *s = wcsrchr(dir, L'\\'); if (s) s[1] = 0;
+        wchar_t cur[MAX_PATH], prev[MAX_PATH];
+        lstrcpyW(cur, dir);  lstrcatW(cur, L"W3CrashFix.activity.log");
+        lstrcpyW(prev, dir); lstrcatW(prev, L"W3CrashFix.activity.previous.log");
+        if (!MoveFileExW(cur, prev, MOVEFILE_REPLACE_EXISTING)) { printf("crashlog: rename of the activity log failed %lu\n", GetLastError()); return 40; }
+        HANDLE o = CreateFileW(cur, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+        if (o == INVALID_HANDLE_VALUE) { printf("crashlog: the fresh activity log could not be opened %lu\n", GetLastError()); return 41; }
+        const char marker[] = "SECOND GAME SESSION marker line: this file is not the stand-in's own log\r\n";
+        DWORD wr; WriteFile(o, marker, (DWORD)strlen(marker), &wr, NULL);
+        CloseHandle(o);
+        *(volatile int *)0 = 1;                            // crash now: the name points at the marker file
+    }
     // Argument "crashswap" (known crash 3, no picture output): after the mod's hooks are in, ask Windows for a swap chain
     // it must refuse (flip model with one buffer), then stop with a breakpoint like the game does. "crashswapok": the same,
     // but a good swap chain is created after the bad one, so the breakpoint must NOT count as known crash 3.
@@ -270,11 +422,69 @@ int wmain(int argc, wchar_t **argv) {
         if (!wcscmp(argv[2], L"crashdeepheap")) HeapLock(GetProcessHeap());
         return deep(0) ? 28 : 29;                              // not reached
     }
+    // Argument "crashbig": a stack overflow by one request of 1 GB (see big_request). The verdict must say so, and must not
+    // say that functions kept calling each other.
+    if (argc > 2 && !wcscmp(argv[2], L"crashbig")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(500);
+        big_request(1024ULL << 20);
+        return 30;                                             // not reached
+    }
+    // Argument "crashmanaged" <file>: load a file from a mod manager's folder (outside the game folder) BEFORE the mod's
+    // first look at the loaded files is over, wait until the mod has logged it, then crash.
+    if (argc > 3 && !wcscmp(argv[2], L"crashmanaged")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        if (!LoadLibraryW(argv[3])) { printf("crashmanaged: %ls not loaded (%lu)\n", argv[3], GetLastError()); return 31; }
+        ID3D12Device *dev = NULL;                              // the mod reads the list of files once D3D12 is there
+        if (FAILED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev))) return 3;
+        Sleep(5000);
+        *(volatile int *)0 = 1;
+    }
+    // Argument "crashguard" (task 33): the game's way of taking our top-level filter's place, then a crash a few
+    // seconds later. The stand-in overwrites the process's top-level filter with a foreign one (that stands in for the
+    // game's own reporter: it handles the crash and ends the process, so the mod never gets to it), waits through a
+    // gap the old code's 30 s check could not reach, and crashes. Old code: the foreign filter is in front at crash
+    // time, so no report is made (the bug Onno found on 15 Dec 2026). New code: the 2 s check has put the mod's
+    // filter back in front, so the mod reports first and then hands over to the foreign one. build.ps1 fails this run
+    // when the crash log is missing.
+    if (argc > 2 && !wcscmp(argv[2], L"crashguard")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);   // no Windows error dialog for this test
+        Sleep(1000);                                                    // the mod has installed its crash handler by now
+        install_foreign();                                              // the game's handler takes our top-level filter's place
+        Sleep(4000);                                                    // the gap: 30 s (old) never re-checked inside it, 2 s (new) does
+        *(volatile int *)0 = 1;                                         // crash in the gap
+        printf("crashguard: the foreign handler did not take over (no crash)\n");   // not reached
+        return 56;
+    }
+    // Argument "crashback" (task 33 r2, case a, the re-entry the old code could loop in): the game's way of calling
+    // our filter back. The stand-in replaces the mod's top-level filter with one that SAVES the mod's filter
+    // (g_callingSaved, like the game does) and, when it gets the crash, calls the saved one back. New code: the mod's
+    // re-entry sees g_inPrev (we are inside its hand-off) and answers "nothing to add" without running the mod's
+    // again, so the stand-in's handler ends the process with 57. Old code (round 0): the mod's re-entry ran the
+    // stand-in's handler again, which ran the mod's again - infinite recursion, a stack overflow, and the process
+    // never ends with 57. build.ps1 checks for 57.
+    if (argc > 2 && !wcscmp(argv[2], L"crashback")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(1000);                                                    // the mod has installed its crash handler by now
+        install_callingback();                                          // the game's handler takes our place AND keeps our filter (calls it back)
+        Sleep(3000);                                                    // the 2 s check re-asserts the mod's filter, so ours is in front at crash time
+        *(volatile int *)0 = 1;                                         // crash: the mod reports, hands over, the stand-in calls the mod's back
+        printf("crashback: did not end with 57 (the re-entry loop did not end)\n");   // not reached
+        return 58;
+    }
     // Argument "crash": crash on purpose, so the mod's crash report (log line, crash log, report page) can be checked.
     if (argc > 2 && !wcscmp(argv[2], L"crash")) {
         SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);   // no Windows error dialog for this test
         Sleep(200);
         *(volatile int *)0 = 1;
+    }
+    // Argument "close" (task 31, part 3, a player's log, 12 Dec 2026): the stand-in does nothing and ends normally. The process
+    // ending must make the mod's DllMain write exactly one "game closed: the game process ended ..." line to the activity log.
+    // A small sleep first: the mod's init thread is still logging by then, and the close line must come out on top
+    // of whatever the log already holds (the build check counts the close lines in the whole file, not just this one).
+    if (argc > 2 && !wcscmp(argv[2], L"close")) {
+        Sleep(400);
+        return 0;
     }
     // Optional second part (argument "heap"): create a D3D12 device and one shader-visible heap after the mod has
     // hooked the device, so the log gets a "create ... caller=witcher3.exe+0x..." line naming this program.

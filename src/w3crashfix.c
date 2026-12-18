@@ -283,6 +283,12 @@ static void game_settings(void) {
 // list grows, and put into the crash summary. A report then shows by itself whether the game was clean. The game's
 // own files are taken from the 5.0.16 Steam folder; a file the game adds later would show up here until it is added.
 static char g_otherFiles[1024] = "not read yet";
+// Mods kept by a mod manager in a folder of its own (Havoc, 12 Dec 2026: "Yes, write both"). A player's reports said
+// "In-game mods: none", but the game had loaded CWSO.asi from <mod list>\mods\..., outside the game folder: a mod manager
+// that shows its mods to the game only (Mod Organizer 2 works like that). scan_mods sees nothing of those mods. So files
+// loaded from a "mods" folder outside the game folder are counted, and the report then says that its list is not complete.
+// Only the number is shown: the report promises the names of mods in the game folder, not of files elsewhere.
+static int g_managedFiles;
 static void mod_version(HMODULE m, char *out, int sz);   // see "the call stack" below
 static const char *const g_gameOwn[] = { "witcher3.exe", "amd_ags_x64.dll", "amd_fidelityfx_framegeneration_dx12.dll",
         "amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll", "crashreporter.resources.dll", "cudart64_50_35.dll",
@@ -300,7 +306,7 @@ static int game_own(const char *file) {
 }
 static void other_files(void) {
     typedef BOOL (WINAPI *EPM_t)(HANDLE, HMODULE *, DWORD, DWORD *);
-    static EPM_t epm; static int tried, lastCount = -1;
+    static EPM_t epm; static int tried, lastCount = -1; int managed = 0;
     if (!tried) { tried = 1; epm = (EPM_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EnumProcessModules"); }
     if (!epm) return;
     wchar_t root[MAX_PATH]; DWORD rl = GetModuleFileNameW(NULL, root, MAX_PATH);
@@ -314,13 +320,22 @@ static void other_files(void) {
     char out[1024]; out[0] = 0;
     for (int i = 0; i < n; i++) {
         wchar_t p[MAX_PATH]; DWORD pl = GetModuleFileNameW(mods[i], p, MAX_PATH);
-        if (!pl || pl >= MAX_PATH || mods[i] == self || _wcsnicmp(p, root, rootLen) || p[rootLen] != L'\\') continue;
+        if (!pl || pl >= MAX_PATH) continue;
+        if (_wcsnicmp(p, root, rootLen) || p[rootLen] != L'\\') {                 // outside the game folder
+            for (const wchar_t *q = p; *q; q++) if (!_wcsnicmp(q, L"\\mods\\", 6)) { managed++; break; }
+            continue;
+        }
+        if (mods[i] == self) continue;
         char rel[MAX_PATH * 3]; WideCharToMultiByte(CP_UTF8, 0, p + rootLen + 1, -1, rel, sizeof rel, NULL, NULL);
         const char *file = rel; for (const char *c = rel; *c; c++) if (*c == '\\' || *c == '/') file = c + 1;
         if (game_own(file) || !_strnicmp(rel, "bin\\ddi\\", 8)) continue;   // bin\ddi holds the game's own store file (Steam.dll, by CD PROJEKT RED)
         char ver[48]; mod_version(mods[i], ver, sizeof ver);
         count++;
         if (o < (int)sizeof out - 120) o += snprintf(out + o, sizeof out - o, "%s%s%s%s", count > 1 ? ", " : "", rel, ver[0] ? " " : "", ver);
+    }
+    if (managed > g_managedFiles) {                      // only up: a file that was there once is enough to know
+        g_managedFiles = managed;
+        logf("mods: %d file(s) loaded from a \"mods\" folder outside the game folder: probably a mod manager that keeps the mods there, so the list of in-game mods may not be complete", managed);
     }
     if (count == lastCount) return;
     lastCount = count;
@@ -628,11 +643,27 @@ static int sg_hook_len(const unsigned char *p, const void **to) {
 // p starts with a hook, and behind it is the code of pat: the function was hooked by someone else. Returns the hook's
 // length, or 0. The bytes the hook covers are taken from pat before comparing; no other memory is read.
 static int sg_hooked(const unsigned char *p, const unsigned char *pat, size_t n, const unsigned char *wild, size_t nw, const void **to) {
-    unsigned char t[128];
+    unsigned char t[256];    // must hold the longest pattern: tl_code is 166 bytes, ol_code 132 (a 128-byte buffer made tl_hooked/ol_hooked always say no - Claude, review-7 point 1)
     int len = sg_hook_len(p, to);
     if (!len || n > sizeof t || (size_t)len >= n) return 0;
     memcpy(t, p, n); memcpy(t, pat, len);
     return sg_match(t, pat, n, wild, nw) ? len : 0;
+}
+// The wild bytes for the "code behind the site" pattern (sg_hooked's pat = the code from the site on): the site's
+// fill PLUS the full pattern's wilds at/after the site, re-based. sg_hooked overwrites the site's first 5 bytes
+// (the jump) with the 5.0.17 code, so those need no wild; but the REST of the site - re-based 5..site_len-1, the
+// int3 a hook like ours writes (sg_jump) - is not overwritten, so it must be wild or it is compared against the
+// 5.0.17 code and mismatches (a working mod identical to ours would not be recognised as hooked). The site's length
+// is the two instructions a hook replaces (TL_CONT-TL_SITE / OL_CONT-OL_SITE). tl_hooked, ol_hooked and their
+// self-tests all build this list the same way now, so the test really tests what the mod does (Claude, review-9
+// point 1: "one small function that both call is enough"). Returns the count.
+static size_t sg_hook_wilds(const unsigned char *wild, size_t nw, size_t off, size_t site_len,
+                            unsigned char *out, size_t out_cap) {
+    size_t n = 0;
+    for (size_t i = 5; i < site_len && n < out_cap; i++) out[n++] = (unsigned char)i;   // the site's fill (after the 5-byte jump)
+    for (size_t i = 0; i < nw && n < out_cap; i++)
+        if (wild[i] >= off) out[n++] = (unsigned char)(wild[i] - off);                 // the full-pattern wilds, re-based
+    return n;
 }
 // Searches [lo, hi) (scan only [slo, shi), checks may look anywhere in [lo, hi)); counts the matches, keeps the first.
 static void sg_search(const unsigned char *lo, const unsigned char *hi, const unsigned char *slo, const unsigned char *shi,
@@ -856,12 +887,417 @@ static const TgDef tg_defs[] = {                     // r8: the slot is in r8d, 
     { 'C', 0x50, 0x1EFB3D0u, 0 }, { 'D', 0x38, 0x1EFB4D0u, 0 }, { 'E', 0x40, 0x1EFB680u, 0 }, { 'F', 0x30, 0x1EFB6A0u, 0 },
     { 'G', 0x70, 0x1EFB6E0u, 0 }, { 'H', 0x20, 0x1EFB840u, 0 }, { 'I', 0x58, 0x1EFB340u, 0 }, { 'J', 0x60, 0x1EFB290u, 0 },
     { 'K', 0x68, 0x1EFB150u, 0 }, { 'L', 0x90, 0x1EFAFE0u, 1 } };
+// Own-code patterns (task 32, stage 2): each letter is found by its OWN byte pattern (own-code-identity),
+// not by its place in the table. The 0x1C0 stride is FORCED (it is the marker of our kind of slot, not 0xA0's
+// 0x280 list). The 0x1345 base is FREE (a layout number a rebuild may move). Branch/call displacements are free.
+static const unsigned char tg_codeC[] = {
+    0x45,0x8B,0xD9,0x8B,0xC2,0x45,0x8B,0xD0,0x83,0xFA,0xFF,0x74,0x7E,0x41,0x83,0xFA,
+    0xFF,0x74,0x78,0x8B,0x54,0x24,0x30,0x85,0xD2,0x74,0x70,0x44,0x8D,0x40,0xFF,0x49,
+    0x81,0xC0,0x45,0x13,0x00,0x00,0x4D,0x69,0xC0,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildC[] = { 12, 18, 26, 34, 35, 36, 37 };
+static const unsigned char tg_codeD[] = {
+    0x83,0xFA,0xFF,0x0F,0x84,0x9F,0x01,0x00,0x00,0x57,0x48,0x83,0xEC,0x30,0x41,0x8B,
+    0xF9,0x4C,0x8B,0xD1,0x41,0x83,0xF8,0xFF,0x0F,0x84,0x85,0x01,0x00,0x00,0xFF,0xCA,
+    0x48,0x81,0xC2,0x45,0x13,0x00,0x00,0x48,0x69,0xD2,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildD[] = { 5, 6, 7, 8, 26, 27, 28, 29, 35, 36, 37, 38 };
+static const unsigned char tg_codeE[] = {
+    0x83,0xFA,0xFF,0x74,0x13,0x41,0x83,0xF8,0xFF,0x74,0x0D,0x8B,0x44,0x24,0x40,0x89,
+    0x44,0x24,0x30,0xE9,0x38,0xFE,0xFF,0xFF };
+static const unsigned char tg_wildE[] = { 4, 10, 20, 21, 22, 23 };
+static const unsigned char tg_codeF[] = {
+    0x4C,0x8B,0xD1,0x83,0xFA,0xFF,0x74,0x25,0x41,0x83,0xF8,0xFF,0x74,0x1F,0xFF,0xCA,
+    0x41,0x8B,0xC8,0x48,0x69,0xC2,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildF[] = { 7, 13 };
+static const unsigned char tg_codeG[] = {
+    0x83,0xFA,0xFF,0x0F,0x84,0x47,0x01,0x00,0x00,0x48,0x89,0x6C,0x24,0x20,0x41,0x56,
+    0x48,0x83,0xEC,0x30,0x48,0x89,0x5C,0x24,0x40,0x44,0x8D,0x42,0xFF,0x48,0x89,0x74,
+    0x24,0x48,0x44,0x8B,0xF2,0x48,0x89,0x7C,0x24,0x50,0x33,0xF6,0x49,0x69,0xF8,0xC0,
+    0x01,0x00,0x00 };
+static const unsigned char tg_wildG[] = { 5, 6, 7, 8 };
+static const unsigned char tg_codeH[] = {
+    0x4C,0x89,0x44,0x24,0x18,0x55,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+    0x48,0x83,0xEC,0x70,0x48,0x8D,0x6C,0x24,0x30,0x48,0x89,0x9D,0x80,0x00,0x00,0x00,
+    0x4D,0x8B,0xE1,0x4D,0x8B,0xF8,0x48,0x8B,0xF1,0x83,0xFA,0xFF,0x0F,0x84,0xF5,0x02,
+    0x00,0x00,0x40,0x32,0xFF,0x33,0xDB,0x41,0x83,0x79,0x0C,0x01,0x75,0x07,0x40,0xB7,
+    0x01,0x41,0x89,0x59,0x0C,0x8D,0x4A,0xFF,0x48,0x81,0xC1,0x45,0x13,0x00,0x00,0x4C,
+    0x69,0xF1,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildH[] = { 46, 47, 48, 49, 61, 75, 76, 77, 78 };
+static const unsigned char tg_codeI[] = {
+    0x48,0x83,0xEC,0x28,0x41,0x8B,0xC1,0x83,0xFA,0xFF,0x74,0x6A,0x41,0x83,0xF8,0xFF,
+    0x74,0x64,0x85,0xC0,0x74,0x60,0x44,0x8B,0x4C,0x24,0x58,0x45,0x85,0xC9,0x74,0x56,
+    0xFF,0xCA,0x48,0x89,0x5C,0x24,0x20,0x48,0x81,0xC2,0x45,0x13,0x00,0x00,0x48,0x69,
+    0xDA,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildI[] = { 11, 17, 21, 31, 42, 43, 44, 45 };
+static const unsigned char tg_codeJ[] = {
+    0x48,0x83,0xEC,0x38,0x41,0x8B,0xC1,0x83,0xFA,0xFF,0x0F,0x84,0x8C,0x00,0x00,0x00,
+    0x41,0x83,0xF8,0xFF,0x0F,0x84,0x82,0x00,0x00,0x00,0x85,0xC0,0x74,0x7E,0x44,0x8B,
+    0x4C,0x24,0x68,0x45,0x85,0xC9,0x74,0x74,0xFF,0xCA,0x48,0x89,0x5C,0x24,0x30,0x48,
+    0x81,0xC2,0x45,0x13,0x00,0x00,0x48,0x69,0xDA,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildJ[] = { 12, 13, 14, 15, 22, 23, 24, 25, 29, 39, 50, 51, 52, 53 };
+static const unsigned char tg_codeK[] = {
+    0x83,0xFA,0xFF,0x0F,0x84,0x25,0x01,0x00,0x00,0x48,0x89,0x5C,0x24,0x20,0x57,0x48,
+    0x83,0xEC,0x20,0x41,0x8B,0xD9,0x48,0x8B,0xF9,0x41,0x83,0xF8,0xFF,0x0F,0x84,0x01,
+    0x01,0x00,0x00,0x8D,0x42,0xFF,0x4C,0x89,0x74,0x24,0x40,0x8B,0xC8,0x48,0x05,0x45,
+    0x13,0x00,0x00,0x4C,0x69,0xF0,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildK[] = { 5, 6, 7, 8, 31, 32, 33, 34, 47, 48, 49, 50 };
+static const unsigned char tg_codeL[] = {
+    0x41,0x83,0xF8,0xFF,0x0F,0x84,0xAC,0x00,0x00,0x00,0x53,0x48,0x81,0xEC,0xD0,0x00,
+    0x00,0x00,0x48,0x8B,0xD9,0x83,0xFA,0xFF,0x0F,0x84,0x90,0x00,0x00,0x00,0xC4,0xC1,
+    0x7C,0x10,0x01,0xC4,0xC1,0x78,0x10,0x49,0x20,0x8B,0xC2,0x41,0x8D,0x48,0xFF,0x48,
+    0x81,0xC1,0x45,0x13,0x00,0x00,0x48,0x89,0xBC,0x24,0xE0,0x00,0x00,0x00,0x48,0xC7,
+    0x44,0x24,0x60,0x00,0x00,0x00,0x00,0x48,0x8D,0x54,0x24,0x20,0xC5,0xFC,0x11,0x44,
+    0x24,0x28,0x48,0x8D,0x3C,0x80,0x41,0x8B,0x41,0x30,0x89,0x44,0x24,0x58,0x41,0x8B,
+    0x41,0x34,0x89,0x44,0x24,0x5C,0x48,0x69,0xC1,0xC0,0x01,0x00,0x00 };
+static const unsigned char tg_wildL[] = { 6, 7, 8, 9, 26, 27, 28, 29, 50, 51, 52, 53 };
 #define TG_N   (sizeof tg_defs / sizeof tg_defs[0])
 #define TG_VT  0x389EFA8u                            // the method table (5.0.17); +0x48 is B, +0x88 is A
 #define TG_C_FAULT 0x1EFB3FDu                        // where C's bad read crashes (both players' crashes)
 #define TG_STUB 80                                   // bytes per stub
 static TgEnt *g_tg;                                  // the stubs' counters, one per function (NULL: not installed)
 static int g_tgOn[TG_N];                             // this entry points at its stub
+static const unsigned char *g_tgFound[TG_N];         // where each letter's pattern was found (NULL: not found)
+static int g_tgProven[TG_N];                         // each letter proven (searched: tg_presearch; 5.0.17: tg_install)
+static void *g_tgTable;                              // the method table (5.0.17: g_base + TG_VT; searched: found); read by tg_install
+static int g_tgTblCount;                             // how many tables were found (searched; 1 on 5.0.17); read by tg_install
+static unsigned g_tgCFault;                          // C's crash spot on a searched version (RVA; 0: not proven / 5.0.17 uses TG_C_FAULT)
+static const unsigned char *const tg_code[TG_N] = { tg_codeC, tg_codeD, tg_codeE, tg_codeF, tg_codeG, tg_codeH, tg_codeI, tg_codeJ, tg_codeK, tg_codeL };
+static const unsigned char *const tg_wild[TG_N] = { tg_wildC, tg_wildD, tg_wildE, tg_wildF, tg_wildG, tg_wildH, tg_wildI, tg_wildJ, tg_wildK, tg_wildL };
+static const size_t tg_len[TG_N] = { sizeof tg_codeC, sizeof tg_codeD, sizeof tg_codeE, sizeof tg_codeF, sizeof tg_codeG,
+                                     sizeof tg_codeH, sizeof tg_codeI, sizeof tg_codeJ, sizeof tg_codeK, sizeof tg_codeL };
+static const size_t tg_wild_len[TG_N] = { sizeof tg_wildC, sizeof tg_wildD, sizeof tg_wildE, sizeof tg_wildF, sizeof tg_wildG,
+                                          sizeof tg_wildH, sizeof tg_wildI, sizeof tg_wildJ, sizeof tg_wildK, sizeof tg_wildL };
+// Does the pattern for letter idx match at p? (p must be within [lo, hi) and readable)
+static int tg_match_at(const unsigned char *p, const unsigned char *lo, const unsigned char *hi, size_t idx) {
+    if (p < lo || p + tg_len[idx] > hi) return 0;
+    if (!readable(p, tg_len[idx])) return 0;
+    return sg_match(p, tg_code[idx], tg_len[idx], tg_wild[idx], tg_wild_len[idx]);
+}
+// Search [slo, shi) for each of the ten patterns, adding to counts[i] and found[i] (the caller initialises them).
+// counts[i] = occurrences, found[i] = first match or NULL.
+static void tg_search(const unsigned char *lo, const unsigned char *hi, const unsigned char *slo, const unsigned char *shi,
+                      int *counts, const unsigned char **found) {
+    for (const unsigned char *p = slo; p + 4 <= shi; p++) {
+        for (size_t idx = 0; idx < TG_N; idx++) {
+            if (p[0] != tg_code[idx][0] || p[1] != tg_code[idx][1] || p[2] != tg_code[idx][2] || p[3] != tg_code[idx][3]) continue;
+            if (tg_match_at(p, lo, hi, idx)) { counts[idx]++; if (!found[idx]) found[idx] = p; }
+        }
+    }
+}
+// The readable pieces of the image: one per committed, non-guarded VirtualQuery region. The search (tg_find_table)
+// and the proof (tg_prove) both read the table, so both go through tg_range_ok, which only reads memory that is
+// committed and readable. The image is NOT assumed to be fully committed - another program or copy protection can
+// make a page unreadable, and a crash fix may never be the cause of a crash (Claude, review-5 part A).
+typedef struct { const unsigned char *s, *e; } TgPiece;
+#define TG_PIECES 8192    // one entry per committed region; a real game image has far fewer, this is generous headroom
+static TgPiece g_tgPieces[TG_PIECES];
+static int g_tgNPieces = 0;
+static int g_tgTruncated = 0;   // the build stopped at TG_PIECES: some regions are not in the list
+static int g_tgMerged = 0;      // tg_range_ok merged the pieces once since the last build (so the hot loop does not re-merge)
+// Build the readable pieces of [lo, hi): one VirtualQuery per region (a start and a size), not one question per
+// 8-byte step (the old code asked per step, ~13.2M questions over the 0x6480000-byte image; the new code asks once
+// per region). Only runs on a game version we did not test (and in the self-test), never on 5.0.17.
+static void tg_build_pieces(const unsigned char *lo, const unsigned char *hi) {
+    g_tgNPieces = 0;
+    g_tgTruncated = 0;
+    g_tgMerged = 0;                           // a fresh list: the next tg_range_ok merges it once
+    const unsigned char *p = lo;
+    while (p < hi && g_tgNPieces < TG_PIECES) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(p, &mi, sizeof mi)) break;
+        const unsigned char *rs = mi.BaseAddress, *re = (const unsigned char *)rs + mi.RegionSize;
+        if (mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            const unsigned char *s = rs < lo ? lo : rs, *e = re > hi ? hi : re;
+            if (s < e) { g_tgPieces[g_tgNPieces].s = s; g_tgPieces[g_tgNPieces].e = e; g_tgNPieces++; }
+        }
+        if (re <= p) break;                     // no forward progress: stop (defensive)
+        p = re;
+    }
+    if (p < hi) g_tgTruncated = 1;              // stopped at TG_PIECES before reaching hi: the list is incomplete
+}
+// Coalesce the pieces into sorted, non-overlapping, gap-free ranges (adjacent pieces merge, so the border of two
+// readable pieces becomes one range - a table across that border still counts as readable). A gap (a region that is
+// not readable) stays a gap and separates two ranges, so a table over a gap does NOT count as readable. O(N log N).
+static void tg_merge_pieces(void) {
+    g_tgMerged = 1;                          // coalesced (a single piece needs no merge): tg_range_ok need not merge again
+    if (g_tgNPieces <= 1) return;
+    for (int i = 1; i < g_tgNPieces; i++) {           // insertion sort (N is small)
+        TgPiece k = g_tgPieces[i]; int j = i - 1;
+        while (j >= 0 && g_tgPieces[j].s > k.s) { g_tgPieces[j + 1] = g_tgPieces[j]; j--; }
+        g_tgPieces[j + 1] = k;
+    }
+    int m = 1;
+    for (int i = 1; i < g_tgNPieces; i++) {
+        if (g_tgPieces[i].s <= g_tgPieces[m - 1].e) {    // touches or overlaps: merge
+            if (g_tgPieces[i].e > g_tgPieces[m - 1].e) g_tgPieces[m - 1].e = g_tgPieces[i].e;
+        } else {
+            g_tgPieces[m++] = g_tgPieces[i];
+        }
+    }
+    g_tgNPieces = m;
+}
+// The last coalesced range whose start is at or before p (or 0 if none: p lies before the first range, in a gap).
+static int tg_piece_at(const unsigned char *p) {
+    int lo = 0, hi = g_tgNPieces;
+    while (lo < hi) { int mid = (lo + hi) / 2; if (g_tgPieces[mid].s <= p) lo = mid + 1; else hi = mid; }
+    return lo > 0 ? lo - 1 : 0;
+}
+// Ensure the current piece list is coalesced (adjacent pieces become one range), exactly once per list. A flag
+// records whether the merge already ran since the last build, so the hot loops (the table search calls this every
+// 8-byte step) do not re-run the O(N^2) merge (Claude, review-7 point 2: the merge must live where it cannot be
+// forgotten, and it must run once, not per call). tg_build_pieces and every synthetic setup reset the flag, so the
+// next question merges again.
+static void tg_ensure_merged(void) { if (!g_tgMerged) tg_merge_pieces(); }
+// Is [p, p+n) covered by one coalesced readable range? A table (0x90 bytes) may lie across the border of two
+// readable pieces and is still readable (the pieces are merged, so the border is inside one range); a GAP is an
+// unreadable region and separates two ranges, so it is not readable. Asking per section with one `readable` would
+// lose a table in the latter case: a section can hold pieces with different protections (the same trap as searching
+// after the jumps' VirtualProtect split the code region, Claude, review-4 point 3, review-5 part A). The merge is
+// done HERE (via tg_ensure_merged), not by the callers, so a section split into adjacent pieces answers "readable"
+// for the whole - a border is inside one range. Without it, adjacent pieces are two ranges and a pattern over the
+// border fails, so the correction was a no-op exactly where it was needed (Claude, review-7 point 2).
+static int tg_range_ok(const unsigned char *p, size_t n) {
+    if (!g_tgNPieces) return readable(p, n);         // no pieces built yet (a self-test's raw buffer, or before tg_build_pieces): the plain readability
+    tg_ensure_merged();                     // coalesce once (idempotent): the border of two pieces becomes one range
+    int i = tg_piece_at(p);
+    if (i >= g_tgNPieces) return 0;
+    if (g_tgPieces[i].s > p) return 0;                // p lies in a gap before this range
+    return (g_tgPieces[i].e >= p + n);
+}
+// Find the method table using the CURRENT readable pieces (g_tgPieces): A at table+0x88, B at table+0x48. Returns
+// the first table and its count. The slot holds the function's address as a value, so the comparison is slot ==
+// pointer (not the bytes at that address). The table can be in any section (in 5.0.17 it is in .rdata, not .text),
+// so this scans the whole image. It only reads memory covered by readable pieces (tg_range_ok), so it never faults
+// on an unreadable page, and it still finds a table that lies across the border of two readable pieces. The anchor
+// is compared first (a plain read inside a readable piece); only a matching anchor gets the second slot compared.
+// Split from tg_find_table so the self-test can inject a synthetic piece list (the border test). (Claude,
+// review-4 point 2, review-5 part A.)
+static void *tg_find_table_pieces(const unsigned char *a, const unsigned char *b, const unsigned char *lo, const unsigned char *hi, int *count) {
+    void *first = NULL; *count = 0;
+    for (const unsigned char *p = lo; p + 0x90 <= hi; p += 8) {
+        if (!tg_range_ok(p, 0x90)) continue;          // not readable here (an unreadable page or a gap between pieces)
+        void **vt = (void **)p;
+        if (vt[0x88 / 8] != (void *)a) continue;      // the anchor first
+        if (vt[0x48 / 8] != (void *)b) continue;
+        (*count)++; if (!first) first = (void *)p;
+    }
+    return first;
+}
+// A pure search over the CURRENT readable pieces (g_tgPieces); it does NOT build a list. Who decides a list is
+// new is the one that starts a new image (tg_presearch, tl_install, ol_install all build it before calling), NOT
+// the searcher (Claude, review-8 point 2: "who should decide that a list is new: the function that searches, or
+// the one that starts a new image?"). With NO list built (a self-test's raw buffer), tg_range_ok falls back to
+// readable(), so the search still works there. A truncated piece list (longer than TG_PIECES regions) is NOT
+// searched: it could miss a table it cannot read (Claude, review-7 point 5). The truncation check and its log
+// live HERE (one place), so they are not duplicated in tg_presearch.
+static void *tg_find_table(const unsigned char *a, const unsigned char *b, const unsigned char *lo, const unsigned char *hi, int *count) {
+    if (g_tgTruncated) {
+        logf("game bug guard: C to L: the readable piece list of the game image is longer than %d entries; the table search is not used (it could not read the whole image)", TG_PIECES);
+        *count = 0; return NULL;
+    }
+    return tg_find_table_pieces(a, b, lo, hi, count);
+}
+// E's extra proof: its jmp (rel32 at bytes 20-23, the last 4 bytes of E) must target dAddr (D's found address).
+// E has no stride of its own - it is short and delegates to D, so the only link that says "E and D are the right pair"
+// is this jump. Checked like sg_check_a checks A's call target (Claude, the E fix).
+static int tg_e_jmp_ok(const unsigned char *e, const unsigned char *dAddr, const unsigned char *lo, const unsigned char *hi) {
+    if (e < lo || e + sizeof tg_codeE > hi || !readable(e + 20, 4)) return 0;
+    int v; memcpy(&v, e + 20, 4);
+    return (e + sizeof tg_codeE + v) == dAddr;
+}
+// The letter at index i (tg_defs order); the proofs name letters, not positions, so reordering tg_defs
+// cannot attach a proof to the wrong letter (Claude, review-4 small).
+static int tg_tgIdx(char letter) {
+    for (size_t i = 0; i < TG_N; i++) if (tg_defs[i].letter == letter) return (int)i;
+    return -1;
+}
+// Prove each letter: found exactly once, the table entry points at it, and (if the table is there twice) it
+// proves NOTHING. E needs D found exactly once, and its jmp targets D.
+// Returns 1 if letter idx is proven, 0 otherwise.
+static int tg_prove(int idx, const unsigned char **found, const int *counts,
+                    void **tbl, int tcnt, const unsigned char *lo, const unsigned char *hi) {
+    if (tcnt != 1) return 0; // the table is found more than once: it is not proven to be THE table
+    if (!found[idx] || counts[idx] != 1) return 0;
+    if (!tbl || !readable((const unsigned char *)tbl, 0x98)) return 0;
+    if (tbl[tg_defs[idx].ofs / 8] != (void *)found[idx]) return 0;
+    {   // E's extra proof, by letter (Claude, review-4 small: letters, not positions)
+        int iE = tg_tgIdx('E'), iD = tg_tgIdx('D');
+        if (idx == iE) {
+            if (iD < 0 || !found[iD] || counts[iD] != 1) return 0; // D must be found exactly once
+            if (!tg_e_jmp_ok(found[idx], found[iD], lo, hi)) return 0;
+        }
+    }
+    return 1;
+}
+// The C to L search, in ONE moment (the plan's "one pass"): each of the ten by its own code in the executable
+// sections, then the table from A and B over the whole image, then the proofs. It reads the results into
+// g_tgFound / g_tgProven / g_tgTable / g_tgTblCount / g_tgCFault; tg_install later reads those, logs, and
+// patches the table (the log order is the same as before the search was moved).
+// It runs in sg_install BEFORE A and B get their jumps, when the code is still untouched (the plan's "one pass").
+// Reading the image again at a later moment is wrong: the search asks for the whole code section in one piece
+// (readable(slo, shi-slo)), and the jump's VirtualProtect can split that region, so a later search would lose all
+// ten (Claude, review-4 point 3). 5.0.17: not called (its path uses the tested addresses).
+static void tg_presearch(void) {
+    static int done = 0;
+    if (!g_sgSearched || done) return;
+    done = 1;
+    int counts[TG_N]; const unsigned char *found[TG_N];
+    for (size_t i = 0; i < TG_N; i++) { counts[i] = 0; found[i] = NULL; }
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);
+    const unsigned char *lo = g_base, *hi = g_base + nt->OptionalHeader.SizeOfImage;
+    // The section check reads through the readable pieces, not one whole-section readable() (the same as the texture
+    // and object list; Claude review-7 point 5: tg_presearch asked readable(slo, shi-slo), which loses a section split
+    // into pieces). Build the pieces ONCE here, so tg_range_ok (this section check) and tg_find_table (the table
+    // search, which used to build its own list) both see the same list. tg_range_ok also protects tg_search's direct
+    // reads (it reads the pattern bytes without checking readability). A truncated list still runs the loop on the
+    // pieces it has (harmless: it can only miss patterns); the authoritative "cannot read the whole image" decision
+    // and its log live in tg_find_table (one place, so they are not duplicated here).
+    tg_build_pieces(lo, hi);
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, s++) {
+        if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const unsigned char *slo = g_base + s->VirtualAddress, *shi = slo + s->Misc.VirtualSize;
+        if (!tg_range_ok(slo, shi - slo)) { logf("game bug guard: C to L: code section %d not readable, not searched", i); continue; }
+        tg_search(lo, hi, slo, shi, counts, found);
+    }
+    for (size_t i = 0; i < TG_N; i++) g_tgFound[i] = found[i];
+    int tcnt = 0; g_tgTable = tg_find_table((const unsigned char *)(g_base + g_sgA), (const unsigned char *)(g_base + g_sgB), lo, hi, &tcnt);
+    g_tgTblCount = tcnt;
+    for (size_t i = 0; i < TG_N; i++) g_tgProven[i] = g_tgTable && tg_prove((int)i, found, counts, g_tgTable, tcnt, lo, hi);
+    // C's crash spot, only when C is proven (it is the read right after C's code; offset = sizeof tg_codeC)
+    g_tgCFault = g_tgProven[0] && found[0] ? (unsigned)((found[0] + sizeof tg_codeC) - g_base) : 0;
+}
+// The self-test's synthetic readable pieces: two pieces [lo, mid) and [mid, hi) (a border at mid), or the same with
+// a gap [g0, g1) where mid is replaced. It leaves the list UNMERGED (g_tgMerged = 0) so the next tg_range_ok runs the
+// merge and coalesces adjacent pieces into one range (that is exactly what the border test is checking); a gap (two
+// non-adjacent pieces) stays two ranges. The self-test cannot really make a buffer unreadable - what is under test is
+// what tg_range_ok SEES, the piece list (Claude, review-7 point 5: "the self-tests call the proofs with a made-up
+// buffer"). It resets g_tgTruncated and g_tgMerged so a case can never leak into the next.
+static void tg_inject_pieces(const unsigned char *lo, const unsigned char *hi, const unsigned char *mid,
+                             const unsigned char *g0) {
+    g_tgNPieces = 2;
+    g_tgPieces[0].s = lo; g_tgPieces[0].e = mid;
+    g_tgPieces[1].s = g0 ? g0 : mid; g_tgPieces[1].e = hi;
+    g_tgTruncated = 0;
+    g_tgMerged = 0;                                    // let tg_range_ok run the merge (coalesce adjacent pieces)
+}
+// Reset counts/found, search [lo, hi) for the ten patterns, and find the table (a at +0x88, b at +0x48).
+// Returns the first table (NULL if none); *tc gets the table count. The self-test below re-uses it per case,
+// so one case can never leak into the next.
+static void *tg_reset_find(const unsigned char *lo, const unsigned char *hi, const unsigned char *a, const unsigned char *b,
+                           int *counts, const unsigned char **found, int *tc) {
+    for (size_t i = 0; i < TG_N; i++) { counts[i] = 0; found[i] = NULL; }
+    tg_search(lo, hi, lo, hi, counts, found);
+    int n; void *tb = tg_find_table(a, b, lo, hi, &n);
+    if (tc) *tc = n;
+    return tb;
+}
+// The C to L search self-test: a made-up image with the ten functions at known places and a made-up table.
+// Cases: good (all proven), a letter there twice, a table there twice, an entry that points at another function,
+// and E with the wrong jump (it must target D). Each case resets the image to the clean state, applies only its own
+// change, re-searches, and checks the answer - so one case can never leak into the next.
+// If the self-test fails, the search is not used (the guard stays off).
+static int tg_selftest(void) {
+    static _Alignas(8) unsigned char t[0x10000];   // _Alignas(8): the table steps of 8 count from t, so the
+                                                   // 8-byte slot reads (vt[0x48/8], vt[0x88/8]) stay aligned (Claude, review-5 part A)
+    const unsigned char *lo = t, *hi = t + sizeof t;
+    int pass = 1;
+    // Build the readable pieces (a global) for this synthetic image, like the real tg_presearch / tl_install /
+    // ol_install do before they search: with a list, tg_range_ok is a cheap merged-range check, so tg_find_table's
+    // 8-byte table steps (8192 per search, several searches, at EVERY start, also on 5.0.17) do not fall back to
+    // readable() -> one VirtualQuery per step (Claude, review-9 point 2: "the self-test asks Windows very often").
+    // The one that starts a new image decides the list, not the searcher (Claude, review-8 point 2: the one that
+    // starts a new image) - that is why THIS function builds it, and why the search (tg_find_table) stays pure.
+    // Case 3b still injects its own synthetic 2-piece list (a border and a gap) on top of it, and the start is
+    // built again after case 3b so the next case does not read through 3b's gap list.
+    tg_build_pieces(lo, hi);
+    // Clean state: the ten functions (0x100 apart, C at 0x100 ... L at 0xA00), E's jmp targets D, and one table
+    // at 0x4000 (the ten at their offsets, fake A and B as values at +0x88/+0x48). Everything else is 0xCC, which
+    // matches no pattern (none of the ten starts with 0xCC) and forms no table.
+    const unsigned char *fakeA = t + 0x9000, *fakeB = t + 0x9100;   // just pointer values the table slots hold
+    void **vt = (void **)(t + 0x4000);
+    memset(t, 0xCC, sizeof t);
+    for (size_t i = 0; i < TG_N; i++) memcpy(t + 0x100 * (i + 1), tg_code[i], tg_len[i]);
+    {   // E (at 0x300) ends with jmp D (at 0x200): rel32 at the last 4 bytes of E
+        int ej = (int)((t + 0x200) - (t + 0x300 + sizeof tg_codeE));
+        memcpy(t + 0x300 + 20, &ej, 4);
+    }
+    memset(vt, 0, 0xA0);
+    for (size_t i = 0; i < TG_N; i++) vt[tg_defs[i].ofs / 8] = (void *)(t + 0x100 * (i + 1));
+    vt[0x88 / 8] = (void *)fakeA;
+    vt[0x48 / 8] = (void *)fakeB;
+    int counts[TG_N]; const unsigned char *found[TG_N];
+    // Case 1: good - each letter found once, the table once, and all ten are proven
+    int tc = 0; void *tbl = tg_reset_find(lo, hi, fakeA, fakeB, counts, found, &tc);
+    if (tc != 1 || tbl != vt) pass = 0;
+    for (size_t i = 0; i < TG_N; i++) { if (counts[i] != 1) pass = 0; if (!tg_prove((int)i, found, counts, (void **)tbl, tc, lo, hi)) pass = 0; }
+    // Case 2: C is there twice (a second copy at 0x3000) -> C is not proven, but D is
+    memcpy(t + 0x3000, tg_codeC, sizeof tg_codeC);
+    tg_reset_find(lo, hi, fakeA, fakeB, counts, found, NULL);
+    if (counts[0] != 2) pass = 0;
+    if (tg_prove(0, found, counts, (void **)vt, 1, lo, hi)) pass = 0;      // C not proven (found twice)
+    if (tg_prove(1, found, counts, (void **)vt, 1, lo, hi) != 1) pass = 0; // D still proven
+    memset(t + 0x3000, 0xCC, sizeof tg_codeC);
+    // Case 3: a second table (at 0x6000) -> two tables: NOTHING is proven (the table is not found exactly once,
+    // so it is not proven to be THE table; the checker and the mod agree - Claude, review-4 point 1)
+    void **vt2 = (void **)(t + 0x6000);
+    memcpy(vt2, vt, 0xA0);
+    {
+        int tc2 = 0; void *tb2 = tg_find_table(fakeA, fakeB, lo, hi, &tc2);
+        if (tc2 != 2 || tb2 != vt) pass = 0;                          // two tables, the first is ours
+        if (tg_prove(0, found, counts, (void **)vt, tc2, lo, hi) != 0) pass = 0; // the table is there twice: C not proven
+        if (tg_prove(1, found, counts, (void **)vt, tc2, lo, hi) != 0) pass = 0; // ...nor D
+    }
+    memset(t + 0x6000, 0xCC, 0xA0);
+    // Case 3b: a table that lies ACROSS the border of two readable pieces is still found, but a GAP (an unreadable
+    // region) inside it is not (Claude, review-5 part A: "a table may lie across the border of two readable pieces.
+    // Is it still found?"). The self-test injects a synthetic piece list (tg_inject_pieces resets the merge flag, so
+    // the next tg_range_ok runs the merge and coalesces the border), so it tests the border/gap logic of tg_range_ok
+    // directly (the real buffer is of course readable; what is under test is what tg_range_ok sees).
+    {
+        tg_inject_pieces(lo, hi, lo + 0x4040, NULL);          // two pieces, border inside the table (0x4000..0x4090)
+        int tbc = 0; void *tbb = tg_find_table_pieces(fakeA, fakeB, lo, hi, &tbc);
+        if (tbc != 1 || tbb != vt) pass = 0;               // the border did NOT hide the table
+        tg_inject_pieces(lo, hi, lo + 0x4040, lo + 0x4060);  // a 0x20 gap at 0x4040..0x4060, inside the table
+        int tgc = 0; void *tgg = tg_find_table_pieces(fakeA, fakeB, lo, hi, &tgc);
+        if (tgc != 0 || tgg != NULL) pass = 0;             // a gap (an unreadable region) must NOT count as readable
+    }
+    // Case 3b left its synthetic 2-piece list (a border, then a gap) in the global; the next case that searches
+    // (case 6, "D twice") must NOT read through it (it would not find the table and pass would go to 0). The one
+    // that starts a new image decides the list is new, not the searcher (Claude, review-8 point 2), so BUILD it
+    // again here for this (unsplit) image - with the list, tg_range_ok is a merged-range check and case 6 sees the
+    // whole buffer as readable (Claude, review-9 point 2: build, do not make the list empty).
+    tg_build_pieces(lo, hi);
+    // Case 4: an entry points at another function -> that letter is not proven, alone
+    vt[0x20 / 8] = (void *)(t + 0x5000);   // H's slot (offset 0x20) points at a foreign place
+    tg_reset_find(lo, hi, fakeA, fakeB, counts, found, NULL);
+    if (tg_prove(5, found, counts, (void **)vt, 1, lo, hi)) pass = 0;      // H not proven (entry points elsewhere)
+    if (tg_prove(1, found, counts, (void **)vt, 1, lo, hi) != 1) pass = 0; // D still proven
+    vt[0x20 / 8] = (void *)(t + 0x600);   // restore (H's own function)
+    // Case 5: E's jump does NOT target D -> E is not proven, but D is
+    {
+        int ej2 = (int)((t + 0x3000) - (t + 0x300 + sizeof tg_codeE));   // point E at some other place
+        memcpy(t + 0x300 + 20, &ej2, 4);
+        tg_reset_find(lo, hi, fakeA, fakeB, counts, found, NULL);
+        if (tg_prove(2, found, counts, (void **)vt, 1, lo, hi)) pass = 0;   // E not proven (wrong jump)
+        if (tg_prove(1, found, counts, (void **)vt, 1, lo, hi) != 1) pass = 0; // D still proven
+        int ej3 = (int)((t + 0x200) - (t + 0x300 + sizeof tg_codeE));     // restore: E jumps at D again
+        memcpy(t + 0x300 + 20, &ej3, 4);
+    }
+    // Case 6: D is there twice (a second copy at 0x3000) -> D and E are off, C stays on (Claude, review-4 self-test)
+    memcpy(t + 0x3000, tg_codeD, sizeof tg_codeD);
+    {
+        int tc6 = 1; void *tb6 = tg_find_table(fakeA, fakeB, lo, hi, &tc6);   // still the one table (D twice is not a table)
+        tg_reset_find(lo, hi, fakeA, fakeB, counts, found, NULL);
+        if (tc6 != 1 || tb6 != vt) pass = 0;
+        if (tg_prove(1, found, counts, (void **)vt, tc6, lo, hi) != 0) pass = 0; // D not proven (found twice)
+        if (tg_prove(2, found, counts, (void **)vt, tc6, lo, hi) != 0) pass = 0; // E not proven (it needs D found exactly once)
+        if (tg_prove(0, found, counts, (void **)vt, tc6, lo, hi) != 1) pass = 0; // C stays proven (found once)
+    }
+    memset(t + 0x3000, 0xCC, sizeof tg_codeD);
+    logf("game bug guard: C to L search self-test %s (7 cases: good, letter twice, table twice, table across a border, entry wrong, E wrong jump, D twice)",
+         pass ? "passed" : "FAILED - the C to L search is not used");
+    return pass;
+}
 // One stub at s for the game's function fn, its counters at e. Returns 0 if a counter is out of reach.
 static int tg_make_stub(unsigned char *s, const void *fn, TgEnt *e, int r8, unsigned slotMax) {
     unsigned lim1 = slotMax ? slotMax + 1 : 0xFFFFFFFFu;
@@ -945,17 +1381,53 @@ static void tg_stubtest(void) {
     else logf("game bug guard: table stub test passed (C to L: slots -1, 0, 1, %u, %u and 561156432, the slot limit on and off)", SG_SLOT_MAX, SG_SLOT_MAX + 1);
 }
 #endif
-// Called by sg_install once A and B are guarded at their tested 5.0.17 addresses.
+// Called by sg_install once A and B are found (5.0.17, or by the code search on another version).
+// On 5.0.17 the addresses and the log lines are exactly as before, and no search happens. On a version found by the
+// code search, each of the ten is found by its OWN code (own-code-identity), the table is found from A and B, and each
+// entry is patched only if it points at its own letter's function (E only if D is found and E's jump targets D); the
+// slot limit is off there (the layout is not the tested one).
 static void tg_install(void) {
-    void **vt = (void **)(g_base + TG_VT);
-    if (!readable((const unsigned char *)vt, 0x98) || vt[0x48 / 8] != (void *)(g_base + SG_B) || vt[0x88 / 8] != (void *)(g_base + SG_A)) {
-        logf("game bug guard: functions C to L not guarded - the game's method table is not where 5.0.17 has it");
-        return;
+    int tcnt; void **vt; int proven[TG_N];
+    if (!g_sgSearched) {
+        vt = (void **)(g_base + TG_VT);
+        tcnt = 1;                                  // 5.0.17: the table is at its tested address, taken as the one table
+        g_tgTable = vt;
+        if (!readable((const unsigned char *)vt, 0x98) || vt[0x48 / 8] != (void *)(g_base + SG_B) || vt[0x88 / 8] != (void *)(g_base + SG_A)) {
+            logf("game bug guard: functions C to L not guarded - the game's method table is not where 5.0.17 has it");
+            return;
+        }
+        for (size_t i = 0; i < TG_N; i++) { g_tgFound[i] = g_base + tg_defs[i].fn; proven[i] = 1; }
+    } else {
+        // Another game version: the search already ran in tg_presearch (in sg_install, BEFORE A and B get their
+        // jumps, while the code is still untouched - the plan's "one pass"; a later search would risk the jump's
+        // VirtualProtect having split the code section readable(slo, shi-slo) asks about, so the ten would be lost.
+        // Claude, review-4 point 3.) Here we only read those results, log, and patch the table.
+        vt = (void *)g_tgTable;
+        tcnt = g_tgTblCount;
+        for (size_t i = 0; i < TG_N; i++) proven[i] = g_tgProven[i];
+        char prov[16] = "", fnd[16] = "", notf[16] = "";
+        size_t np = 0, nf = 0, nn = 0;
+        for (size_t i = 0; i < TG_N; i++) {
+            if (!g_tgFound[i]) notf[nn++] = tg_defs[i].letter;
+            else if (proven[i]) prov[np++] = tg_defs[i].letter;
+            else fnd[nf++] = tg_defs[i].letter;
+        }
+        if (vt)
+            logf("game bug guard: C to L on another game version, table at witcher3.exe+0x%X: proven (on): %s; found but not proven (off): %s; not found (off): %s",
+                 (unsigned)((unsigned char *)vt - g_base), np ? prov : "-", nf ? fnd : "-", nn ? notf : "-");
+        else
+            logf("game bug guard: C to L on another game version, the method table was not found (A at witcher3.exe+0x%X, B at +0x%X): proven (on): %s; found but not proven (off): %s; not found (off): %s",
+                 g_sgA, g_sgB, np ? prov : "-", nf ? fnd : "-", nn ? notf : "-");
+        if (vt && tcnt != 1) logf("game bug guard: C to L: the method table was found %d times, so none of the ten is proven", tcnt);
+        int nProven = 0;
+        for (size_t i = 0; i < TG_N; i++) if (proven[i]) nProven++;
+        if (!nProven) { logf("game bug guard: C to L not guarded - no function could be proven on this game version"); return; }
     }
     void *fns[TG_N];
-    for (size_t i = 0; i < TG_N; i++) fns[i] = (void *)(g_base + tg_defs[i].fn);
+    for (size_t i = 0; i < TG_N; i++) fns[i] = (void *)g_tgFound[i];
+    unsigned slotMax = g_sgSearched ? 0 : SG_SLOT_MAX;     // the limit is off on a version found by the search
     unsigned char *m = sg_alloc_near();
-    if (!m || !tg_make_stubs(m, fns, SG_SLOT_MAX)) { logf("game bug guard: functions C to L not guarded - the stubs could not be made"); return; }
+    if (!m || !tg_make_stubs(m, fns, slotMax)) { logf("game bug guard: functions C to L not guarded - the stubs could not be made"); return; }
     g_tg = (TgEnt *)(m + 0x1000);
     DWORD old;
     if (!VirtualProtect(vt, 0x98, PAGE_READWRITE, &old)) {
@@ -965,17 +1437,23 @@ static void tg_install(void) {
     char on[16] = "", other[16] = ""; size_t no = 0, nx = 0;
     for (size_t i = 0; i < TG_N; i++) {
         void *volatile *slot = &vt[tg_defs[i].ofs / 8];
-        if (*slot == fns[i]) { InterlockedExchangePointer((void *volatile *)slot, m + i * TG_STUB); g_tgOn[i] = 1; on[no++] = tg_defs[i].letter; }
-        else other[nx++] = tg_defs[i].letter;      // another mod changed this entry first: left alone
+        if (proven[i] && *slot == fns[i]) { InterlockedExchangePointer((void *volatile *)slot, m + i * TG_STUB); g_tgOn[i] = 1; on[no++] = tg_defs[i].letter; }
+        else other[nx++] = tg_defs[i].letter;               // not proven, or another mod changed this entry first: left alone
     }
     VirtualProtect(vt, 0x98, old, &old);
-    logf("game bug guard: also on for %zu more functions of the same game object (%s), in its method table at witcher3.exe+0x%X "
-         "(stubs at %p): a bad slot there is turned into the game's own \"no slot\"; each one is logged%s%s",
-         no, on, TG_VT, (void *)m, nx ? ". Left alone, another mod or add-on changed them first: " : "", other);
+    if (!g_sgSearched)
+        logf("game bug guard: also on for %zu more functions of the same game object (%s), in its method table at witcher3.exe+0x%X "
+             "(stubs at %p): a bad slot there is turned into the game's own \"no slot\"; each one is logged%s%s",
+             no, on, TG_VT, (void *)m, nx ? ". Left alone, another mod or add-on changed them first: " : "", other);
+    else
+        logf("game bug guard: C to L on %zu function(s) of the same game object (%s), in its method table at witcher3.exe+0x%X "
+             "(stubs at %p): a bad slot there is turned into the game's own \"no slot\" (the slot limit is off on this game version); each one is logged%s%s",
+             no, on, (unsigned)((unsigned char *)vt - g_base), (void *)m, nx ? ". Left alone (not proven, or another mod or add-on changed them first): " : "", other);
 }
 static void sg_install(int wanted) {
     if (!g_base) { g_sgState = "not this program"; return; }
     int selftest = sg_selftest();
+    int tgSelftest = tg_selftest();   // the C to L search self-test (a made-up image); the search is not used when it fails
 #ifdef W3_CRASHTEST
     sg_stubtest();
     tg_stubtest();
@@ -1020,6 +1498,7 @@ static void sg_install(int wanted) {
     unsigned char *m = sg_alloc_near();
     if (!m) { g_sgState = "off (no memory near the game)"; logf("game bug guard: not installed - no memory within 2 GB of the game"); return; }
     g_sgSlotMax = g_sgSearched ? 0 : SG_SLOT_MAX;
+    if (g_sgSearched) tg_presearch();   // the C to L search, while the code is still untouched (before A and B get their jumps)
     SgData *d = (SgData *)(m + 0x1000);
     int ok = sg_make_stubs(m, g_base + g_sgA + 10, g_base + g_sgB + 11, g_sgSlotMax);   // after the replaced instructions (5.0.17: SG_A_CONT, SG_B_CONT)
     unsigned char *sa = m, *sb = m + 64;
@@ -1037,7 +1516,11 @@ static void sg_install(int wanted) {
         logf(ok ? "game bug guard: on - slot 0 in the game's functions at witcher3.exe+0x%X and +0x%X is skipped like \"no slot\" (stubs at %p; the experimental slot limit is off on this game version); each skip is logged"
                 : "game bug guard: could not be installed (functions at witcher3.exe+0x%X and +0x%X, memory at %p, error %lu)",
              g_sgA, g_sgB, (void *)m, err);
-    if (ok && !g_sgSearched) tg_install();
+    if (ok) {
+        if (!g_sgSearched) tg_install();
+        else if (tgSelftest) tg_install();
+        else logf("game bug guard: C to L not searched on this game version - the C to L search self-test failed");
+    }
 }
 static void sg_caller(void *a, char *out, size_t n) {
     HMODULE h = NULL; wchar_t w[MAX_PATH]; char name[64] = "?";
@@ -1065,6 +1548,11 @@ static void sg_caller(void *a, char *out, size_t n) {
 #define TL_CONT   0x1C9AE09u                         // after those two instructions
 #define TL_EXIT   0x1C9AE45u                         // releases the lock, returns edi + 1
 #define TL_MAX    0x2000u                            // the list's room: (0x50020 - 0x20) / 0x28
+#define TL_END1   0x0Au                              // the three list-end displacements (a rebuild may move the list)
+#define TL_END2   0x1Eu                              // ...the proof reads these, and they must all agree and give TL_MAX
+#define TL_END3   0x4Au
+#define TL_LBASE  0x20u                              // the list starts at object+0x20
+#define TL_LSTEP  0x28u                              // each texture place is 0x28 bytes
 #ifdef W3_CRASHTEST
 #define TL_STEP   64                                 // test builds log the list's growth in small steps
 #else
@@ -1082,6 +1570,12 @@ static const unsigned char tl_code[] = {             // +0x1C9ADDC .. +0x1C9AE81
     0x4b,0x04,0x83,0xe9,0x01,0x7e,0x07,0x85,0xd2,0x75,0x03,0x86,0x43,0x0c,0x48,0x8b,
     0x5c,0x24,0x30,0x8d,0x47,0x01,0x48,0x8b,0x7c,0x24,0x38,0x48,0x8b,0x6c,0x24,0x40,
     0x48,0x83,0xc4,0x20,0x5e,0xc3 };
+// The bytes a rebuild of the game may change, skipped when the code is searched for on another version (offsets into
+// tl_code). The checker reads this from the source (it no longer keeps its own copy - Claude, task-32 stage 2): the
+// three list-end displacements (0x0A-0x0D, 0x1E-0x21, 0x4A-0x4D) and the call's rel32 (0x65-0x68). The site (0x24-0x2C,
+// lea/mov) and the two jump targets the guard writes are NOT wild: they are the code the guard sits on, found by the
+// pattern and written by the guard. Written in decimal, as sg_wildA (the checker's parse_wild reads decimal offsets).
+static const unsigned char tl_wild[] = { 10,11,12,13, 30,31,32,33, 74,75,76,77, 101,102,103,104 };
 typedef struct { volatile LONG peak, left; } TlData;  // the most places in use, and the textures left out (written by the stub)
 static TlData *g_tl;                                 // NULL: the guard is not installed
 static unsigned g_tlMax = TL_MAX;                    // the limit in use
@@ -1138,28 +1632,289 @@ static void tl_stubtest(void) {
     else logf("texture list guard: stub test passed (0, 1, %u, %u and %u places in use)", TL_MAX - 1, TL_MAX, TL_MAX + 1);
 }
 #endif
+// A code-pattern search, reused by the texture list now and the object list next (Claude, task-32 stage 2: "the
+// search helper should be reusable for the object list, no third copy"): it is the one copy of the scan. It scans
+// [slo, shi) for `pat` (skipping the `wild` offsets), adding matches to *count and keeping the first in *found; the
+// caller sets both to 0 / NULL first and may call it once per section (as sg_install does), so the matches across
+// sections add up. The first 4 bytes of `pat` (all non-wild) are a cheap pre-filter, like sg_search, so the full
+// comparison runs only at candidates. The caller checks the section is readable before calling (the established
+// pattern), so the reads here are safe; the scan is bounded to [slo, shi - n].
+static void code_search(const unsigned char *slo, const unsigned char *shi,
+                        const unsigned char *pat, size_t n, const unsigned char *wild, size_t nw,
+                        int *count, const unsigned char **found) {
+    if (shi - slo < n) return;
+    for (const unsigned char *p = slo; p + n <= shi; p++) {
+        if (p[0] != pat[0] || p[1] != pat[1] || p[2] != pat[2] || p[3] != pat[3]) continue;
+        if (sg_match(p, pat, n, wild, nw)) { (*count)++; if (!*found) *found = p; }
+    }
+}
+// The texture list search: a thin wrapper over code_search for the tl_code pattern (the object list gets an
+// equivalent wrapper later, so there is no third copy of the scan).
+static void tl_search(const unsigned char *slo, const unsigned char *shi, int *count, const unsigned char **found) {
+    code_search(slo, shi, tl_code, sizeof tl_code, tl_wild, sizeof tl_wild, count, found);
+}
+// Prove a found place: the pattern is inside the image and readable, the three list-end displacements agree, and the
+// limit is exactly TL_MAX (8,192). The proof reads ONLY the three ends (found+0x0A, found+0x1E, found+0x4A, each 4
+// bytes, all inside the 166-byte pattern) - the limit is computed from the end value, so it never reads outside the
+// pattern (Claude, task-32 stage 2: "what does your proof read, and can it read outside the image?"). Matches the
+// checker's guard_tl (found once is checked by the caller; the ends agree; the limit is 8,192).
+static int tl_prove(const unsigned char *found, const unsigned char *lo, const unsigned char *hi) {
+    if (found < lo || found + sizeof tl_code > hi) return 0;        // the pattern must be inside the image
+    if (!tg_range_ok(found, sizeof tl_code)) return 0;             // the pattern (and the three ends) must be readable (piece by piece: the proof is not used when the pieces were not built)
+    unsigned e1, e2, e3;
+    memcpy(&e1, found + TL_END1, 4); memcpy(&e2, found + TL_END2, 4); memcpy(&e3, found + TL_END3, 4);
+    if (e1 != e2 || e2 != e3) return 0;                             // the three list ends must agree
+    unsigned end = e1;
+    if (end <= TL_LBASE) return 0;                                  // the end must be past the list start
+    if ((end - TL_LBASE) % TL_LSTEP) return 0;                      // the list size must be a whole number of places
+    return ((end - TL_LBASE) / TL_LSTEP) == TL_MAX;                 // and exactly 8,192 places
+}
+// The texture list search self-test (a made-up image; the search and the proof are not used when it fails -
+// Claude, task-32 stage 2). Four cases: good at another place (found once, proven); the code twice (found twice, not
+// proven); one end different (found, but the ends disagree, not proven); all three ends different (found, the ends
+// disagree, not proven). Each case resets the image and applies only its own change, so one case can never leak into
+// the next.
+static int tl_selftest(void) {
+    static _Alignas(8) unsigned char t[0x20000];   // _Alignas(8): the 4-byte end reads stay aligned (Claude, task-32 stage 2)
+    const unsigned char *lo = t, *hi = t + sizeof t;
+    int pass = 1;
+    int count, proven;
+    const unsigned char *found;
+    unsigned good = 0x50020;   // the ends that give the 5.0.17 limit (8,192)
+    // Reset the readable pieces (a global): the proofs read through tg_range_ok, which uses the pieces if any were
+    // built (a real install builds them; an earlier self-test's pieces case left two). With NONE, tg_range_ok falls
+    // back to readable() (a raw buffer), so the non-pieces cases below test the proof, not the pieces. Only the
+    // pieces case (last) injects a synthetic list (Claude, review-7 point 5: the self-tests call the proofs with a
+    // made-up buffer).
+    g_tgNPieces = 0; g_tgTruncated = 0; g_tgMerged = 0;
+    // The end displacements are wild in the search (the proof reads them), so they can hold the good value, a wrong
+    // value, or a mix - that is exactly what the four cases set. "Proven" = found exactly once AND the three ends
+    // agree AND the limit is 8,192 (tl_prove is the last two, the count is the first). count/found are reset before
+    // every case: tl_search adds to them, so they must start clean.
+    // Case 1: good at another place - found once (at the made-up place, not at TL_CODE) and proven
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c1 = t + 0x8000;
+    memcpy(c1, tl_code, sizeof tl_code);
+    memcpy(c1 + TL_END1, &good, 4); memcpy(c1 + TL_END2, &good, 4); memcpy(c1 + TL_END3, &good, 4);
+    count = 0; found = NULL; tl_search(lo, hi, &count, &found);
+    proven = (count == 1) && tl_prove(found, lo, hi);
+    if (count != 1 || found != c1 || !proven) pass = 0;
+    // Case 2: the code at two places - found twice: NOT proven (proven needs it found exactly once)
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *a = t + 0x8000, *b = t + 0xA000;
+      memcpy(a, tl_code, sizeof tl_code); memcpy(b, tl_code, sizeof tl_code);
+      memcpy(a + TL_END1, &good, 4); memcpy(a + TL_END2, &good, 4); memcpy(a + TL_END3, &good, 4);
+      memcpy(b + TL_END1, &good, 4); memcpy(b + TL_END2, &good, 4); memcpy(b + TL_END3, &good, 4); }
+    count = 0; found = NULL; tl_search(lo, hi, &count, &found);
+    proven = (count == 1) && tl_prove(found, lo, hi);
+    if (count != 2 || proven) pass = 0;
+    // Case 3: one end different - found (the ends are wild), but the ends disagree: NOT proven
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c3 = t + 0x8000;
+    memcpy(c3, tl_code, sizeof tl_code);
+    memcpy(c3 + TL_END1, &good, 4); memcpy(c3 + TL_END2, &good, 4); memcpy(c3 + TL_END3, &good, 4);
+    c3[TL_END2] = 0x30;   // one end different
+    count = 0; found = NULL; tl_search(lo, hi, &count, &found);
+    proven = (count == 1) && tl_prove(found, lo, hi);
+    if (count != 1 || found != c3 || proven) pass = 0;
+    // Case 4: all three ends different - found, but the ends disagree: NOT proven
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c4 = t + 0x8000;
+    memcpy(c4, tl_code, sizeof tl_code);
+    memcpy(c4 + TL_END1, &good, 4); memcpy(c4 + TL_END2, &good, 4); memcpy(c4 + TL_END3, &good, 4);
+    c4[TL_END1] = 0x11; c4[TL_END2] = 0x22; c4[TL_END3] = 0x33;   // all three ends different
+    count = 0; found = NULL; tl_search(lo, hi, &count, &found);
+    proven = (count == 1) && tl_prove(found, lo, hi);
+    if (count != 1 || found != c4 || proven) pass = 0;
+    // Case 5: all three ends agree, but on HALF the size (4,096 places, not 8,192) - found once and the ends
+    // agree, so this case is the one that FAILS if `== TL_MAX` is taken out of tl_prove (Claude, review-6
+    // part A.2: "which case fails if somebody takes == TL_MAX out?"). The ends are wild to find, so a resized
+    // list still matches: it is FOUND but NOT proven, and the log says the size it found.
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c5 = t + 0x8000;
+    memcpy(c5, tl_code, sizeof tl_code);
+    unsigned half = TL_LBASE + (TL_MAX / 2) * TL_LSTEP;   // the end that gives half the size (4,096)
+    memcpy(c5 + TL_END1, &half, 4); memcpy(c5 + TL_END2, &half, 4); memcpy(c5 + TL_END3, &half, 4);
+    count = 0; found = NULL; tl_search(lo, hi, &count, &found);
+    proven = (count == 1) && tl_prove(found, lo, hi);
+    if (count != 1 || found != c5 || proven) pass = 0;
+    // Case 6: a site that another mod hooked - the guard must say "hooked" (tl_hooked = 1), not "not hooked". The 5.0.17
+    // code is at s, and a 5-byte rel32 jump sits at TL_SITE (s + 0x24): the code WAS there, it is just hooked at the site
+    // (Claude, review-7 cases: "a case for a site that another mod hooked (point 1)"). The pattern is the code behind the
+    // hook (tl_code from 0x24), and only the wild bytes BEHIND the site are re-based into it (0x4A-0x4D and 0x65-0x68
+    // become 0x26-0x29 and 0x41-0x44); the ones before the site (0x0A-0x0D, 0x1E-0x21) are part of the hook's own bytes.
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *s = t + 0x8000;
+      size_t off = TL_SITE - TL_CODE;                              // 0x24 = 36: the site's offset into tl_code
+      unsigned char hw[32];
+      size_t hn = sg_hook_wilds(tl_wild, sizeof tl_wild, off, TL_CONT - TL_SITE, hw, sizeof hw);
+      memcpy(s, tl_code, sizeof tl_code);                          // the 5.0.17 code at s
+      memcpy(s + TL_END1, &good, 4); memcpy(s + TL_END2, &good, 4); memcpy(s + TL_END3, &good, 4);
+      s[off] = 0xE9; memcpy(s + off + 1, (void *)s, 4);           // a rel32 jump at TL_SITE (s+36); the target value does not matter
+      const void *to = NULL;
+      if (!sg_hooked(s + off, tl_code + off, sizeof tl_code - off, hw, hn, &to)) pass = 0;   // the hooked site is recognised
+      if (sg_hooked(s, tl_code, sizeof tl_code, tl_wild, sizeof tl_wild, &to)) pass = 0;     // ...but not as the whole code (no hook at the start)
+    }
+    // Case 7: a mod like ours that wrote the 5-byte jump AND filled the rest of the site with int3 (0xCC) - that is
+    // exactly what sg_jump does. sg_hooked must still say "hooked": it overwrites the first 5 bytes (the jump) with
+    // the 5.0.17 code and matches the rest, so the 0xCC fill must be in the wild list - it is not overwritten and is
+    // not the 5.0.17 code, so without that it would mismatch (sg_hook_wilds marks it). The 9 bytes of the site
+    // (TL_SITE .. TL_SITE+9) become 0xE9 rel32 + 4 bytes of 0xCC. If the fill were not wild, a working mod identical
+    // to ours would not be recognised (Claude, review-8 point 3: "add a case with the fill. Don't change the answer
+    // for A and B."; review-9 point 1: "repair the code, not the test ... one small function that both call is enough").
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *s = t + 0x8000;
+      size_t off = TL_SITE - TL_CODE;
+      unsigned char hw[32];
+      size_t hn = sg_hook_wilds(tl_wild, sizeof tl_wild, off, TL_CONT - TL_SITE, hw, sizeof hw);
+      memcpy(s, tl_code, sizeof tl_code);                          // the 5.0.17 code at s
+      memcpy(s + TL_END1, &good, 4); memcpy(s + TL_END2, &good, 4); memcpy(s + TL_END3, &good, 4);
+      s[off] = 0xE9; memcpy(s + off + 1, (void *)s, 4);           // a rel32 jump at TL_SITE (s+36)
+      memset(s + off + 5, 0xCC, 4);                                 // ...and the rest of the site filled with int3
+      const void *to = NULL;
+      if (sg_hooked(s + off, tl_code + off, sizeof tl_code - off, hw, hn, &to) != 5) pass = 0; // the 5-byte jump is still recognised (its length, not 0)
+      if (sg_hooked(s, tl_code, sizeof tl_code, tl_wild, sizeof tl_wild, &to)) pass = 0; }    // ...but not as the whole code (the 0xCC fill is not the 5.0.17 code)
+    // Case 8: a code section split into two readable pieces - the search must still find a pattern across the border
+    // (point 2, as in the C to L case 3b). The proof uses tg_range_ok (piece by piece), and the search is read-only
+    // over readable memory, so a section split at its middle is still searchable and the pattern across the border is
+    // still proven (a gap would not be: it is an unreadable region and the merge does not close it).
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *c8 = t + 0x8000;
+      memcpy(c8, tl_code, sizeof tl_code);
+      memcpy(c8 + TL_END1, &good, 4); memcpy(c8 + TL_END2, &good, 4); memcpy(c8 + TL_END3, &good, 4);
+      count = 0; found = NULL; tl_search(lo, hi, &count, &found);   // the scan reads the raw (readable) buffer
+      proven = (count == 1) && tl_prove(found, lo, hi);             // the proof reads it piece by piece
+      if (count != 1 || found != c8 || !proven) pass = 0;
+      // the border falls INSIDE the pattern (the first end, at 0x0A, is on one side, the pattern's start on the other)
+      tg_inject_pieces(lo, hi, c8 + 0x08, NULL);
+      if (!tg_range_ok(c8, sizeof tl_code)) pass = 0;               // the whole pattern is still readable across the border
+      proven = (count == 1) && tl_prove(found, lo, hi);             // ...and still proven
+      if (proven != 1) pass = 0;
+      // a GAP inside the pattern: the border case that MUST NOT count as readable
+      tg_inject_pieces(lo, hi, c8 + 0x08, c8 + 0x18);
+      if (tg_range_ok(c8, sizeof tl_code)) pass = 0;                // a gap (an unreadable region) must not be read across
+      if (tl_prove(found, lo, hi)) pass = 0; }                      // ...so the proof must fail over a gap
+    logf("texture list guard: search self-test %s (8 cases: good at another place, the code twice, one end different, all three ends different, all three ends half-size, a site another mod hooked, a mod like ours that filled the site, a code section in two pieces)",
+         pass ? "passed" : "FAILED - the code search is not used");
+    return pass;
+}
+// The one copy of the installing (limit, memory, stub, jump, state): the 5.0.17 path and the searched path differ
+// only in WHERE the place is (site/cont/exit) and one log line. Keeping it once means a correction in the limit,
+// the memory, the stub, the jump or the state cannot be forgotten in the other path (Claude, review-6 part A.5).
+static void tl_setup(int wanted, unsigned testLimit, unsigned site, unsigned cont, unsigned exit, int searched) {
+    if (!wanted) { g_tlState = "off (GameBugGuard=0)"; logf("texture list guard: off (GameBugGuard=0 in W3CrashFix.ini)"); return; }
+    if (testLimit && testLimit < TL_MAX) { g_tlMax = testLimit; logf("TEST: TextureListTestLimit=%u in W3CrashFix.ini - the texture list counts as full at %u instead of %u", testLimit, testLimit, TL_MAX); }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g_tlState = "off (no memory near the game)"; logf("texture list guard: not installed - no memory within 2 GB of the game"); return; }
+    if (!tl_make_stub(m, g_base + cont, g_base + exit, g_tlMax) || !sg_jump(g_base + site, cont - site, m)) {
+        g_tlState = "off (patching failed)";
+        logf("texture list guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", site, (void *)m, GetLastError());
+        return;
+    }
+    g_tl = (TlData *)(m + 0x1000);
+    g_tlState = searched ? "on (found by the code search, untested game version)" : "on";
+    if (searched)
+        logf("texture list guard: on (experimental) - the game's texture list at witcher3.exe+0x%X stops at %u textures (stub at %p); found by the code search at witcher3.exe+0x%X (an untested game version); textures left out are logged", site, g_tlMax, (void *)m, site - (TL_SITE - TL_CODE));
+    else
+        logf("texture list guard: on (experimental) - the game's texture list at witcher3.exe+0x%X stops at %u textures (stub at %p); textures left out are logged", site, g_tlMax, (void *)m);
+}
+// At TL_SITE a jump of another mod or add-on sits, and behind it is the 5.0.17 code (the site bytes are the two
+// instructions a hook replaces: lea eax,[rcx+1] / mov r8d,0xFFFF, at tl_code+0x24). The code WAS there; it is just
+// hooked. Returning 1 means "the guard stays off, but the log says the truth" - the guard does not patch over another
+// mod's change (the same stance as A/B's sg_hooked_first). We check AT TL_SITE (not TL_CODE): that is where a mod
+// like ours puts its jump, so a hook there shows a jump at TL_SITE with the rest of the 5.0.17 code behind it
+// (Claude, review-7 point 1: "at which address does it look for a jump, and where do we (and a mod like ours) put
+// one?"). The pattern is the code BEHIND the site, so it is tl_code from (TL_SITE-TL_CODE) for the rest of the 166
+// bytes (142 of them) - a 128-byte buffer in sg_hooked could not hold it, so that was enlarged to 256. The wild bytes
+// (built by sg_hook_wilds, the one list tl_hooked and the self-test share) are the list-end displacements and the
+// call's rel32 - only the ones BEHIND the site (offset >= 0x24) re-based into the smaller pattern, the ones before
+// it part of the hook's own bytes - PLUS the site's fill (re-based 5..8), the int3 a hook like ours writes: it is not
+// overwritten by sg_hooked and is not the 5.0.17 code, so it must be wild or a mod like ours is not recognised as
+// hooked (review-9 point 1).
+static int tl_hooked(void) {
+    const unsigned char *site = g_base + TL_SITE;
+    if (!readable(site, sizeof tl_code)) return 0;
+    const void *to = NULL;
+    size_t off = TL_SITE - TL_CODE;                       // the site's offset into tl_code (0x24 = 36)
+    unsigned char hw[32];                                 // the site's fill + the wild bytes behind the site, re-based
+    size_t hn = sg_hook_wilds(tl_wild, sizeof tl_wild, off, TL_CONT - TL_SITE, hw, sizeof hw);
+    int h = sg_hooked(site, tl_code + off, sizeof tl_code - off, hw, hn, &to);
+    if (!h) return 0;
+    g_tlState = "off (another mod or add-on had already changed the game's texture list function)";
+    logf("texture list guard: not installed - another mod or add-on changed the game's texture list function before W3CrashFix loaded (witcher3.exe+0x%X jumps to %p, the rest is the 5.0.17 code). Patching over its change could break both, so the guard stays off", TL_SITE, to);
+    return 1;
+}
+// The texture list guard. The tested address of 5.0.17 (patch 5.02) is looked at first: if the code is there, it is
+// used as is - the same log lines, no search (Claude, task-32 stage 2: "5.0.17 stays the same"). On another version
+// the code is searched for, and there is exactly ONE of the three answers in the log (Claude, review-6 part A.3):
+// proven and on; found but not proven and off; not found and off. A line BEFORE the search says the code at the
+// tested place is not that of 5.0.17, so it is searched for - WITHOUT "not installed" (that would be a second
+// answer, review-7 point 4). Every address the stub and the log use comes from the place that was found
+// (site = found+0x24, cont = found+0x2D, exit = found+0x69, all inside the 166-byte pattern). GameBugGuard=0 leaves
+// the game untouched. The installing is shared via tl_setup (Claude, review-6 part A.5).
 static void tl_install(int wanted, unsigned testLimit) {     // testLimit: 0, or a lower limit (test builds only)
     if (!g_base) { g_tlState = "not this program"; return; }
 #ifdef W3_CRASHTEST
     tl_stubtest();
 #endif
-    if (!readable(g_base + TL_CODE, sizeof tl_code) || memcmp(g_base + TL_CODE, tl_code, sizeof tl_code)) {
-        g_tlState = "off (the game's code is not that of 5.0.17)";
-        logf("texture list guard: not installed - the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02)", TL_CODE);
+    // 1. The tested address of game 5.0.17 (patch 5.02) first: if the code is there, it is used as is - the same
+    //    log lines, no search.
+    if (readable(g_base + TL_CODE, sizeof tl_code) && memcmp(g_base + TL_CODE, tl_code, sizeof tl_code) == 0) {
+        tl_setup(wanted, testLimit, TL_SITE, TL_CONT, TL_EXIT, 0);
         return;
     }
-    if (!wanted) { g_tlState = "off (GameBugGuard=0)"; logf("texture list guard: off (GameBugGuard=0 in W3CrashFix.ini)"); return; }
-    if (testLimit && testLimit < TL_MAX) { g_tlMax = testLimit; logf("TEST: TextureListTestLimit=%u in W3CrashFix.ini - the texture list counts as full at %u instead of %u", testLimit, testLimit, TL_MAX); }
-    unsigned char *m = sg_alloc_near();
-    if (!m) { g_tlState = "off (no memory near the game)"; logf("texture list guard: not installed - no memory within 2 GB of the game"); return; }
-    if (!tl_make_stub(m, g_base + TL_CONT, g_base + TL_EXIT, g_tlMax) || !sg_jump(g_base + TL_SITE, TL_CONT - TL_SITE, m)) {
-        g_tlState = "off (patching failed)";
-        logf("texture list guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", TL_SITE, (void *)m, GetLastError());
+    // 2. At TL_CODE a jump of another mod or add-on, with the 5.0.17 code behind it: the code was there, it is
+    //    hooked. Off, and the log says so (not "not found"). (Claude, review-6 part A.4.)
+    if (tl_hooked()) return;
+    // 3. GameBugGuard=0: the guard is off and NOTHING is searched - so this question must come BEFORE the
+    //    "so it is searched for" line (Claude, review-8 point 4: "the log now says 'so it is searched for', and
+    //    the next line says the guard is off and nothing is searched. Which question must come first?").
+    if (!wanted) { g_tlState = "off (GameBugGuard=0)"; logf("texture list guard: off (GameBugGuard=0 in W3CrashFix.ini) - the game's code is not touched"); return; }
+    // 4. Not 5.0.17: the code at the tested address is not that of 5.0.17. Say what is true at this moment - the
+    //    code is not at the tested place, so it is searched for - WITHOUT "not installed": that reads as a final
+    //    answer, and the real answer (not found / found but not proven / proven and on) still comes (Claude,
+    //    review-7 point 4: two answers in one log). Compare A and B's single "not found" line.
+    logf("texture list guard: the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02), so it is searched for", TL_CODE);
+    int tlSelftest = tl_selftest();   // the texture list search self-test (a made-up image); the search is not used when it fails
+    if (!tlSelftest) { g_tlState = "off (the code search self-test failed)"; logf("texture list guard: not installed - the code search is not used (its self-test failed)"); return; }
+    int count = 0; const unsigned char *found = NULL;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);
+    const unsigned char *lo = g_base, *hi = g_base + nt->OptionalHeader.SizeOfImage;
+    // The search and the proof read through the readable pieces (tg_build_pieces / tg_range_ok), not one whole-section
+    // readable() (Claude, review-6 part A.1): A and B's jumps have already run by the time this runs, and a jump's
+    // VirtualProtect can split the code region, so a section-level readable() could say no where the code is still
+    // readable piece by piece. A pattern across the border of two pieces is still readable (the pieces are merged).
+    tg_build_pieces(lo, hi);
+    if (g_tgTruncated) { g_tlState = "off (the readable piece list is too long)"; logf("texture list guard: not installed - the readable piece list of the game image is longer than %d entries; the search is not used (it could not read the whole image)", TG_PIECES); return; }
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, s++) {
+        if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const unsigned char *slo = g_base + s->VirtualAddress, *shi = slo + s->Misc.VirtualSize;
+        if (!tg_range_ok(slo, shi - slo)) { logf("texture list guard: code section %d not readable, not searched", i); continue; }
+        tl_search(slo, shi, &count, &found);
+    }
+    if (count == 0) {
+        g_tlState = "off (the texture list code was not found)";
+        logf("texture list guard: not found (off) - the texture list code was not found on this game version (0 matches; the 5.0.17 pattern, wild tl_wild[]); the list is not guarded");
         return;
     }
-    g_tl = (TlData *)(m + 0x1000);
-    g_tlState = "on";
-    logf("texture list guard: on (experimental) - the game's texture list at witcher3.exe+0x%X stops at %u textures (stub at %p); textures left out are logged", TL_SITE, g_tlMax, (void *)m);
+    // Proven needs all of: found exactly once, the three list ends agree, the limit is 8,192. If any is missing,
+    // it is "found but not proven" (off) - the same answer as "found twice", since proven needs it found once.
+    // The log says the size it DID find (a new game version may have a different one; it helps when we see it).
+    if (count != 1 || !tl_prove(found, lo, hi)) {
+        g_tlState = "off (found, not proven)";
+        unsigned end = 0; if (found) memcpy(&end, found + TL_END1, 4);
+        unsigned derived = (end > TL_LBASE && !((end - TL_LBASE) % TL_LSTEP)) ? (end - TL_LBASE) / TL_LSTEP : 0;
+        logf("texture list guard: found but not proven (off) - the texture list code was found %d time(s), first at witcher3.exe+0x%X; to be proven it must be found once, the three list ends must agree, and the limit must be %u (8,192). The first match's three ends gave a limit of %u (the 5.0.17 limit is %u)", count, (unsigned)(found - g_base), TL_MAX, derived, TL_MAX);
+        return;
+    }
+    // Proven: found once, the ends agree, the limit is 8,192. Install, with every address from the place that was
+    // found (site = found+0x24, cont = found+0x2D, exit = found+0x69 - all inside the 166-byte pattern).
+    unsigned found_offs = (unsigned)(found - g_base);
+    unsigned site = found_offs + (TL_SITE - TL_CODE);   // the place a place is added (found+0x24)
+    unsigned cont = site + 9;                           // after the two replaced instructions (found+0x2D)
+    unsigned exit = found_offs + (TL_EXIT - TL_CODE);   // the function's exit (found+0x69)
+    tl_setup(wanted, testLimit, site, cont, exit, 1);
 }
 static void tl_watch(void) {                         // called by sg_watch: every 2 seconds and on the crash path
     static LONG seenPeak, seenLeft; static DWORD at;
@@ -1204,6 +1959,13 @@ static const unsigned char ol_code[] = {             // +0x2686AA0 .. +0x2686B23
     0x48,0x03,0xc0,0xc5,0xf8,0x11,0x04,0xc7,0xff,0x87,0x00,0x65,0x01,0x00,0x8b,0x54,
     0x24,0x78,0x41,0xff,0xc7,0x44,0x3b,0xfa,0x72,0x86,0x45,0x33,0xe4,0x48,0x8d,0x87,
     0x00,0x65,0x01,0x00 };
+// The bytes a rebuild of the game may change, skipped when the code is searched for on another version (offsets into
+// ol_code). The checker reads this from the source (it no longer keeps its own copy - Claude, task-32 stage 2): the
+// two bit-map displacements (0x20-0x23, 0x40-0x43 = the bit map's start 0x1A6510) and the call's rel32 (0x38-0x3B).
+// The entry base (0x51, add rax,0x1651 -> 0x16510) and the count (0x4B, 0x16500, what the stub reads first) are NOT
+// wild: they keep the stub's count place and entry base true. Written in decimal, as tl_wild (the checker's parse_wild
+// reads decimal offsets).
+static const unsigned char ol_wild[] = { 32,33,34,35, 56,57,58,59, 64,65,66,67 };
 static TlData *g_ol;                                 // NULL: the guard is not installed
 static unsigned g_olMax = OL_MAX;                    // the limit in use
 static const char *g_olState = "not checked";        // for the crash log
@@ -1266,28 +2028,273 @@ static void ol_stubtest(void) {
     else logf("object list guard: stub test passed (0, 1, %u, %u and %u objects in the list)", OL_MAX - 1, OL_MAX, OL_MAX + 1);
 }
 #endif
+// The object list search: a thin wrapper over code_search for the ol_code pattern (the one copy of the scan is
+// shared with the texture list; the object list is the second user, Claude, task-32 stage 2).
+static void ol_search(const unsigned char *slo, const unsigned char *shi, int *count, const unsigned char **found) {
+    code_search(slo, shi, ol_code, sizeof ol_code, ol_wild, sizeof ol_wild, count, found);
+}
+// Prove a found place. The pattern states the list's size in four ways, and all of them must agree on OL_MAX
+// (102,400): (1) found exactly once (the count, checked by the caller); (2) the two bit-map displacements (0x20,
+// 0x40) agree; (3) the entry base (0x51, 'add rax,0x1651' -> 0x16510, NOT wild) is a whole number of entries
+// below the bit map; (4) the 'cmp [rax],imm32' right AFTER the 132-byte pattern. For (4) the limit is the one
+// number that stands after the pattern: before reading its 4-byte value, the 2-byte instruction itself must be
+// there (0x81 0x38) - a bare number is not a limit (Claude, task-32 part B: "is it only the number, or must the
+// instruction itself be there too?"). Matches the checker's guard_ol (found once is checked by the caller).
+static int ol_prove(const unsigned char *found, const unsigned char *lo, const unsigned char *hi) {
+    if (found < lo || found + sizeof ol_code > hi) return 0;        // the pattern must be inside the image
+    if (!tg_range_ok(found, sizeof ol_code + 6)) return 0;         // the pattern AND the 6 bytes after it (the cmp [rax],imm32 + its limit) must be readable (piece by piece)
+    unsigned entrybase; memcpy(&entrybase, found + 0x51, 4); entrybase *= 16;   // 'add rax,0x1651' -> 0x16510
+    unsigned bm1, bm2; memcpy(&bm1, found + 0x20, 4); memcpy(&bm2, found + 0x40, 4);
+    if (bm1 != bm2) return 0;                                       // the two bit maps must agree
+    if (bm1 <= entrybase) return 0;                                 // the bit map must be past the entries
+    if ((bm1 - entrybase) % 16) return 0;                           // a whole number of 16-byte entries
+    unsigned derived = (bm1 - entrybase) / 16;                       // the number of entries the bit maps give
+    if (found[sizeof ol_code] != 0x81 || found[sizeof ol_code + 1] != 0x38) return 0;   // the 'cmp [rax],imm32' must be there
+    unsigned cmpval; memcpy(&cmpval, found + sizeof ol_code + 2, 4); // its limit
+    if (derived != cmpval) return 0;                                 // the bit maps and the limit must agree
+    return cmpval == OL_MAX;                                         // and exactly 102,400 objects
+}
+// The object list search self-test (a made-up image; the search and the proof are not used when it fails). Five
+// cases, one that fails when each step of the proof is taken out (the table is in the report): good at another
+// place (found once, proven); the code twice (found twice, not proven); the limit after the code changed (the bit
+// maps give 102,400 but the 'cmp' says otherwise, not proven); the two bit maps differ (not proven); the list
+// resized (bit maps moved out consistently, the limit doubled: the size they agree on is not 102,400, not proven).
+static int ol_selftest(void) {
+    static _Alignas(8) unsigned char t[0x20000];   // _Alignas(8): the 4-byte reads stay aligned (as tl_selftest)
+    const unsigned char *lo = t, *hi = t + sizeof t;
+    int pass = 1;
+    int count, proven;
+    const unsigned char *found;
+    unsigned bm_good = 0x1A6510u;   // the two bit maps that give the 5.0.17 limit (102,400): (0x1A6510 - 0x16510) / 16
+    // Reset the readable pieces (a global) so the non-pieces cases use tg_range_ok's readable() fallback; only the
+    // last case injects a synthetic list (as tl_selftest, so one case can never leak into the next).
+    g_tgNPieces = 0; g_tgTruncated = 0; g_tgMerged = 0;
+    // place ol_code at c, with the two bit maps = bm (at 0x20 and 0x40) and the 'cmp [rax],imm32' = cv after the
+    // pattern. The entry base (0x51) and the count (0x4B) are NOT wild, so they stay ol_code's values.
+    #define place_ol(c, bm, cv) do { \
+        unsigned _bm = (bm), _cv = (cv); unsigned char *_cmp = (c) + sizeof ol_code; \
+        memcpy((c), ol_code, sizeof ol_code); memcpy((c) + 0x20, &_bm, 4); memcpy((c) + 0x40, &_bm, 4); \
+        _cmp[0] = 0x81; _cmp[1] = 0x38; memcpy(_cmp + 2, &_cv, 4); \
+    } while (0)
+    // Case 1: good at another place - found once (at the made-up place, not at OL_CODE) and proven
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c1 = t + 0x8000;
+    place_ol(c1, bm_good, OL_MAX);
+    count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+    proven = (count == 1) && ol_prove(found, lo, hi);
+    if (count != 1 || found != c1 || !proven) pass = 0;
+    // Case 2: the code at two places - found twice: NOT proven (proven needs it found exactly once)
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *a = t + 0x8000, *b = t + 0xA000; place_ol(a, bm_good, OL_MAX); place_ol(b, bm_good, OL_MAX); }
+    count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+    proven = (count == 1) && ol_prove(found, lo, hi);
+    if (count != 2 || proven) pass = 0;
+    // Case 3: the 'cmp' limit after the pattern changed - found once and the bit maps give 102,400, but the limit
+    // disagrees: NOT proven (this is the case that fails if 'derived == cmpval' is taken out of ol_prove)
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c3 = t + 0x8000;
+    place_ol(c3, bm_good, OL_MAX + 1);
+    count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+    proven = (count == 1) && ol_prove(found, lo, hi);
+    if (count != 1 || found != c3 || proven) pass = 0;
+    // Case 4: the two bit maps differ - found (the bit maps are wild to find), but they disagree: NOT proven
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c4 = t + 0x8000;
+    place_ol(c4, bm_good, OL_MAX);
+    c4[0x40] = 0x99;   // one bit map different
+    count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+    proven = (count == 1) && ol_prove(found, lo, hi);
+    if (count != 1 || found != c4 || proven) pass = 0;
+    // Case 5: the list RESIZED - the two bit maps move out consistently (to a bigger list) and the 'cmp' limit
+    // doubles with them: the size they agree on is not 102,400: NOT proven (this is the case that fails if
+    // 'cmpval == OL_MAX' is taken out of ol_prove; a new game version with a bigger list would look like this)
+    memset(t, 0xCC, sizeof t);
+    unsigned char *c5 = t + 0x8000;
+    place_ol(c5, 0x16510u + (2 * OL_MAX) * 16, 2 * OL_MAX);
+    count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+    proven = (count == 1) && ol_prove(found, lo, hi);
+    if (count != 1 || found != c5 || proven) pass = 0;
+    // Case 6 (step 3): the entry base (0x51) is NOT a whole number of entries below the bit maps - the two bit maps
+    // agree (both wild) and the 'cmp' limit agrees with them, but (bm - entrybase) % 16 != 0: NOT proven. This is the
+    // case that fails if the '(bm1 - entrybase) % 16' check is taken out of ol_prove (Claude, review-7 cases: "step 3:
+    // give both bit maps the same value that isn't a whole number of entries, and choose the cmp so that only step 3
+    // can catch it"). entrybase is ol_code's 0x1651*16 = 0x16510 (NOT wild).
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *c6 = t + 0x8000; unsigned bad = 0x1A6511u; place_ol(c6, bad, (bad - 0x16510u) / 16);
+      count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+      proven = (count == 1) && ol_prove(found, lo, hi);
+      if (count != 1 || found != c6 || proven) pass = 0; }
+    // Case 7 (step 4a): the 'cmp [rax],imm32' after the pattern is ABSENT (the two instruction bytes 0x81 0x38 are not
+    // there) - the bit maps give 102,400 but the limit is not there: NOT proven. This is the case that fails if the
+    // "cmp must be there" check is taken out of ol_prove (Claude, review-7 cases: "step 4a: change the first or second
+    // byte of the cmp after place_ol").
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *c7 = t + 0x8000; place_ol(c7, bm_good, OL_MAX);
+      c7[sizeof ol_code] = 0x81; c7[sizeof ol_code + 1] = 0x99;   // the second byte of the cmp is not 0x38
+      count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+      proven = (count == 1) && ol_prove(found, lo, hi);
+      if (count != 1 || found != c7 || proven) pass = 0; }
+    // Case 8: a site that another mod hooked - the guard must say "hooked" (ol_hooked = 1), not "not hooked". The 5.0.17
+    // code is at s, and a 5-byte rel32 jump sits at OL_SITE (s + 0x30): the code WAS there, it is just hooked at the site
+    // (Claude, review-7 cases: "a case for a site that another mod hooked (point 1)"). The pattern is the code behind the
+    // hook (ol_code from 0x30), and only the wild bytes BEHIND the site are re-based into it (0x38-0x3B and 0x40-0x43
+    // become 0x8-0x0B and 0x10-0x13); the one before the site (0x20-0x23) is part of the hook's own bytes.
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *s = t + 0x8000;
+      size_t off = OL_SITE - OL_CODE;                              // 0x30 = 48: the site's offset into ol_code
+      unsigned char hw[32];
+      size_t hn = sg_hook_wilds(ol_wild, sizeof ol_wild, off, OL_CONT - OL_SITE, hw, sizeof hw);
+      memcpy(s, ol_code, sizeof ol_code);                          // the 5.0.17 code at s
+      memcpy(s + 0x20, &bm_good, 4); memcpy(s + 0x40, &bm_good, 4);
+      s[off] = 0xE9; memcpy(s + off + 1, (void *)s, 4);           // a rel32 jump at OL_SITE (s+48); the target value does not matter
+      const void *to = NULL;
+      if (!sg_hooked(s + off, ol_code + off, sizeof ol_code - off, hw, hn, &to)) pass = 0;   // the hooked site is recognised
+      if (sg_hooked(s, ol_code, sizeof ol_code, ol_wild, sizeof ol_wild, &to)) pass = 0; }    // ...but not as the whole code (no hook at the start)
+    // Case 9: a mod like ours that wrote the 5-byte jump AND filled the rest of the site with int3 (0xCC) - that is
+    // exactly what sg_jump does. sg_hooked must still say "hooked": it overwrites the first 5 bytes (the jump) with
+    // the 5.0.17 code and matches the rest, so the 0xCC fill must be in the wild list - it is not overwritten and is
+    // not the 5.0.17 code, so without that it would mismatch (sg_hook_wilds marks it). The 7 bytes of the site
+    // (OL_SITE .. OL_SITE+7) become 0xE9 rel32 + 2 bytes of 0xCC. If the fill were not wild, a working mod identical
+    // to ours would not be recognised (Claude, review-8 point 3: "add a case with the fill. Don't change the answer
+    // for A and B."; review-9 point 1: "repair the code, not the test ... one small function that both call is enough").
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *s = t + 0x8000;
+      size_t off = OL_SITE - OL_CODE;
+      unsigned char hw[32];
+      size_t hn = sg_hook_wilds(ol_wild, sizeof ol_wild, off, OL_CONT - OL_SITE, hw, sizeof hw);
+      memcpy(s, ol_code, sizeof ol_code);                          // the 5.0.17 code at s
+      memcpy(s + 0x20, &bm_good, 4); memcpy(s + 0x40, &bm_good, 4);
+      s[off] = 0xE9; memcpy(s + off + 1, (void *)s, 4);           // a rel32 jump at OL_SITE (s+48)
+      memset(s + off + 5, 0xCC, 2);                                 // ...and the rest of the site filled with int3
+      const void *to = NULL;
+      if (sg_hooked(s + off, ol_code + off, sizeof ol_code - off, hw, hn, &to) != 5) pass = 0; // the 5-byte jump is still recognised (its length, not 0)
+      if (sg_hooked(s, ol_code, sizeof ol_code, ol_wild, sizeof ol_wild, &to)) pass = 0; }    // ...but not as the whole code (the 0xCC fill is not the 5.0.17 code)
+    // Case 10: a code section split into two readable pieces - a pattern across the border is still readable and
+    // proven, a GAP inside it is not (point 2, as in the C to L case 3b; Claude, review-7 cases: "one for a section
+    // in pieces"). The proof reads through tg_range_ok (piece by piece); the search is read-only over readable memory.
+    memset(t, 0xCC, sizeof t);
+    { unsigned char *c10 = t + 0x8000; place_ol(c10, bm_good, OL_MAX);
+      count = 0; found = NULL; ol_search(lo, hi, &count, &found);
+      proven = (count == 1) && ol_prove(found, lo, hi);   // no pieces yet: readable fallback, so proven
+      if (count != 1 || found != c10 || !proven) pass = 0;
+      tg_inject_pieces(lo, hi, c10 + 0x10, NULL);    // the border falls INSIDE the pattern (at 0x10)
+      if (!tg_range_ok(c10, sizeof ol_code + 6)) pass = 0; // the whole pattern (+cmp) is still readable across the border
+      if (ol_prove(found, lo, hi) != 1) pass = 0;         // ...and still proven
+      tg_inject_pieces(lo, hi, c10 + 0x10, c10 + 0x18);   // a GAP inside the pattern
+      if (tg_range_ok(c10, sizeof ol_code + 6)) pass = 0;           // a gap (an unreadable region) must not be read across
+      if (ol_prove(found, lo, hi)) pass = 0; }                     // ...so the proof must fail over a gap
+    logf("object list guard: search self-test %s (10 cases: good at another place, the code twice, the limit after the code changed, the two bit maps differ, the list resized, the entry base not a whole number, the cmp after the code absent, a site another mod hooked, a mod like ours that filled the site, a code section in two pieces)",
+         pass ? "passed" : "FAILED - the code search is not used");
+    return pass;
+}
+// The one copy of the installing (limit, memory, stub, jump, state): the 5.0.17 path and the searched path differ
+// only in WHERE the place is (site/cont/skip) and one log line (the same as the texture list, tl_setup - a
+// correction in one is not forgotten in the other).
+static void ol_setup(int wanted, unsigned testLimit, unsigned site, unsigned cont, unsigned skip, int searched) {
+    if (!wanted) { g_olState = "off (GameBugGuard=0)"; logf("object list guard: off (GameBugGuard=0 in W3CrashFix.ini)"); return; }
+    if (testLimit && testLimit < OL_MAX) { g_olMax = testLimit; logf("TEST: ObjectListTestLimit=%u in W3CrashFix.ini - the object list counts as full at %u instead of %u", testLimit, testLimit, OL_MAX); }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g_olState = "off (no memory near the game)"; logf("object list guard: not installed - no memory within 2 GB of the game"); return; }
+    if (!ol_make_stub(m, g_base + cont, g_base + skip, g_olMax) || !sg_jump(g_base + site, cont - site, m)) {
+        g_olState = "off (patching failed)";
+        logf("object list guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", site, (void *)m, GetLastError());
+        return;
+    }
+    g_ol = (TlData *)(m + 0x1000);
+    g_olState = searched ? "on (found by the code search, untested game version)" : "on";
+    if (searched)
+        logf("object list guard: on (experimental) - the game's list of world objects at witcher3.exe+0x%X stops at %u objects (stub at %p); found by the code search at witcher3.exe+0x%X (an untested game version); objects left out are logged", site, g_olMax, (void *)m, site - (OL_SITE - OL_CODE));
+    else
+        logf("object list guard: on (experimental) - the game's list of world objects at witcher3.exe+0x%X stops at %u objects (stub at %p); objects left out are logged", site, g_olMax, (void *)m);
+}
+// At OL_SITE a jump of another mod or add-on sits, and behind it is the 5.0.17 code (the site bytes are the two
+// instructions a hook replaces: mov rcx,[rdi+0x68] / mov edx,r12d, at ol_code+0x30). Same stance as tl_hooked and
+// A/B's sg_hooked_first: the guard stays off, but the log says the truth. Checked AT OL_SITE (not OL_CODE), the place
+// a mod like ours hooks (Claude, review-7 point 1). The pattern is the code behind the site, ol_code from 0x30 for
+// the rest (84 bytes); the wild bytes (sg_hook_wilds, shared with the self-test) are re-based into it (the entry base
+// and count are NOT wild, so they stay checked) PLUS the site's fill (re-based 5..6), the int3 a hook like ours
+// writes: not overwritten and not the 5.0.17 code, so it must be wild or a mod like ours is not recognised as hooked
+// (review-9 point 1).
+static int ol_hooked(void) {
+    const unsigned char *site = g_base + OL_SITE;
+    if (!readable(site, sizeof ol_code)) return 0;
+    const void *to = NULL;
+    size_t off = OL_SITE - OL_CODE;                       // the site's offset into ol_code (0x30 = 48)
+    unsigned char hw[32];                                 // the site's fill + the wild bytes behind the site, re-based
+    size_t hn = sg_hook_wilds(ol_wild, sizeof ol_wild, off, OL_CONT - OL_SITE, hw, sizeof hw);
+    int h = sg_hooked(site, ol_code + off, sizeof ol_code - off, hw, hn, &to);
+    if (!h) return 0;
+    g_olState = "off (another mod or add-on had already changed the game's object list function)";
+    logf("object list guard: not installed - another mod or add-on changed the game's object list function before W3CrashFix loaded (witcher3.exe+0x%X jumps to %p, the rest is the 5.0.17 code). Patching over its change could break both, so the guard stays off", OL_SITE, to);
+    return 1;
+}
+// The object list guard. The tested address of 5.0.17 (patch 5.02) is looked at first: if the code is there, it is
+// used as is - the same log lines, no search. On another version the code is searched for (the one shared code_search),
+// and there is exactly ONE of the three answers in the log (as the texture list, review-6 part A.3): proven and on;
+// found but not proven and off; not found and off. Every address the stub and the log use comes from the place that
+// was found (site = found+0x30, cont = found+0x37, skip = found+0x72, all inside the 132-byte pattern). GameBugGuard=0
+// leaves the game untouched. The installing is shared via ol_setup; the search runs through the readable pieces
+// (the same as the texture list, review-6 part A.1).
 static void ol_install(int wanted, unsigned testLimit) {     // testLimit: 0, or a lower limit (test builds only)
     if (!g_base) { g_olState = "not this program"; return; }
 #ifdef W3_CRASHTEST
     ol_stubtest();
 #endif
-    if (!readable(g_base + OL_CODE, sizeof ol_code) || memcmp(g_base + OL_CODE, ol_code, sizeof ol_code)) {
-        g_olState = "off (the game's code is not that of 5.0.17)";
-        logf("object list guard: not installed - the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02)", OL_CODE);
+    // 1. The tested address of game 5.0.17 (patch 5.02) first: if the code is there, it is used as is - the same
+    //    log lines, no search.
+    if (readable(g_base + OL_CODE, sizeof ol_code) && memcmp(g_base + OL_CODE, ol_code, sizeof ol_code) == 0) {
+        ol_setup(wanted, testLimit, OL_SITE, OL_CONT, OL_SKIP, 0);
         return;
     }
-    if (!wanted) { g_olState = "off (GameBugGuard=0)"; logf("object list guard: off (GameBugGuard=0 in W3CrashFix.ini)"); return; }
-    if (testLimit && testLimit < OL_MAX) { g_olMax = testLimit; logf("TEST: ObjectListTestLimit=%u in W3CrashFix.ini - the object list counts as full at %u instead of %u", testLimit, testLimit, OL_MAX); }
-    unsigned char *m = sg_alloc_near();
-    if (!m) { g_olState = "off (no memory near the game)"; logf("object list guard: not installed - no memory within 2 GB of the game"); return; }
-    if (!ol_make_stub(m, g_base + OL_CONT, g_base + OL_SKIP, g_olMax) || !sg_jump(g_base + OL_SITE, OL_CONT - OL_SITE, m)) {
-        g_olState = "off (patching failed)";
-        logf("object list guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", OL_SITE, (void *)m, GetLastError());
+    // 2. At OL_CODE a jump of another mod or add-on, with the 5.0.17 code behind it: the code was there, it is
+    //    hooked. Off, and the log says so (not "not found").
+    if (ol_hooked()) return;
+    // 3. GameBugGuard=0: the guard is off and NOTHING is searched - so this question must come BEFORE the
+    //    "so it is searched for" line (Claude, review-8 point 4: "the log now says 'so it is searched for', and
+    //    the next line says the guard is off and nothing is searched. Which question must come first?").
+    if (!wanted) { g_olState = "off (GameBugGuard=0)"; logf("object list guard: off (GameBugGuard=0 in W3CrashFix.ini) - the game's code is not touched"); return; }
+    // 4. Not 5.0.17: the code at the tested address is not that of 5.0.17. Say what is true at this moment - the
+    //    code is not at the tested place, so it is searched for - WITHOUT "not installed": that reads as a final
+    //    answer, and the real answer (not found / found but not proven / proven and on) still comes (Claude,
+    //    review-7 point 4). Compare A and B's single "not found" line.
+    logf("object list guard: the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02), so it is searched for", OL_CODE);
+    int olSelftest = ol_selftest();   // the object list search self-test (a made-up image); the search is not used when it fails
+    if (!olSelftest) { g_olState = "off (the code search self-test failed)"; logf("object list guard: not installed - the code search is not used (its self-test failed)"); return; }
+    int count = 0; const unsigned char *found = NULL;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);
+    const unsigned char *lo = g_base, *hi = g_base + nt->OptionalHeader.SizeOfImage;
+    tg_build_pieces(lo, hi);
+    if (g_tgTruncated) { g_olState = "off (the readable piece list is too long)"; logf("object list guard: not installed - the readable piece list of the game image is longer than %d entries; the search is not used (it could not read the whole image)", TG_PIECES); return; }
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++, s++) {
+        if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const unsigned char *slo = g_base + s->VirtualAddress, *shi = slo + s->Misc.VirtualSize;
+        if (!tg_range_ok(slo, shi - slo)) { logf("object list guard: code section %d not readable, not searched", i); continue; }
+        ol_search(slo, shi, &count, &found);
+    }
+    if (count == 0) {
+        g_olState = "off (the object list code was not found)";
+        logf("object list guard: not found (off) - the object list code was not found on this game version (0 matches; the 5.0.17 pattern, wild ol_wild[]); the list is not guarded");
         return;
     }
-    g_ol = (TlData *)(m + 0x1000);
-    g_olState = "on";
-    logf("object list guard: on (experimental) - the game's list of world objects at witcher3.exe+0x%X stops at %u objects (stub at %p); objects left out are logged", OL_SITE, g_olMax, (void *)m);
+    // Proven needs all of: found exactly once, the two bit maps agree, the entry base is a whole number of entries
+    // below them, the 'cmp [rax],imm32' is there, and the limit is 102,400. If any is missing, it is "found but not
+    // proven" (off) - the log says the size the first bit map implies (it helps when a new game version comes).
+    if (count != 1 || !ol_prove(found, lo, hi)) {
+        g_olState = "off (found, not proven)";
+        unsigned entrybase = 0, bm1 = 0;
+        if (found) { unsigned eb; memcpy(&eb, found + 0x51, 4); entrybase = eb * 16; memcpy(&bm1, found + 0x20, 4); }
+        unsigned derived = (entrybase && bm1 > entrybase && !((bm1 - entrybase) % 16)) ? (bm1 - entrybase) / 16 : 0;
+        logf("object list guard: found but not proven (off) - the object list code was found %d time(s), first at witcher3.exe+0x%X; to be proven it must be found once, the two bit maps must agree, the entry base must be a whole number of entries below them, and the limit must be %u (102,400). The first match's bit map gave a limit of %u (the 5.0.17 limit is %u)", count, (unsigned)(found - g_base), OL_MAX, derived, OL_MAX);
+        return;
+    }
+    // Proven: found once, the bit maps agree, the entry base is whole, the limit is 102,400. Install, with every
+    // address from the place that was found (site = found+0x30, cont = found+0x37, skip = found+0x72).
+    unsigned found_offs = (unsigned)(found - g_base);
+    unsigned site = found_offs + (OL_SITE - OL_CODE);   // the place the guard sits on (found+0x30)
+    unsigned cont = site + 7;                            // after the two replaced instructions (found+0x37)
+    unsigned skip = found_offs + (OL_SKIP - OL_CODE);   // the loop's next object (found+0x72)
+    ol_setup(wanted, testLimit, site, cont, skip, 1);
 }
 static void ol_watch(void) {                         // called by sg_watch: every 2 seconds and on the crash path
     static LONG seenPeak, last; static unsigned long long seenSkips; static DWORD at;
@@ -1302,10 +2309,171 @@ static void ol_watch(void) {                         // called by sg_watch: ever
         seenSkips = g_olSkips; at = GetTickCount();
     }
 }
+// ---------------------------------------------------------------- item lookup guard (EXPERIMENTAL; Onno, 16 Dec 2026: "Start both")
+// Three players crashed at 5.0.17 +0x1FA9A95, reading [r8+0x54] with r8 = 0 (task 34, read by Qwen, checked by Claude).
+// The caller (+0x2066C6D .. +0x206769B) goes through a list of item numbers and looks each one up in a list of 0x98-byte
+// entries (the number at +0x60). When the number is not found, r8 = 0 and it still calls +0x1FA9A60, which reads r8
+// without a check. A missing check in the game; what puts an unknown number in the list is not known. Our reading, not
+// proven: the preview figure in a menu ("PreviewEntity", "hair", "mask" in this code), most likely Geralt in the inventory.
+// The guard changes the call at +0x20672EF: it now goes to a stub. With an entry (r8 != 0) the stub jumps on to
+// +0x1FA9A60 and nothing changes. Without one it drops the return address and goes on at +0x20675E8, the game's own end
+// of the loop round: it reloads ecx and r10, clears the result slot ([rbp-0x19], [rbp-0x21]) and takes the next number,
+// so that one item is passed over. Why the call and not +0x20672CC (Qwen's place): +0x20672CF, three bytes further,
+// is where the "found" path jumps in (+0x206746B), so a 5-byte jump at +0x20672CC would cut that instruction in two. At
+// the call everything between the two has run, as on the normal path, and only the call's own 4 bytes change.
+// Not tested in a game yet. The figure may miss that one item; whether the game also wants it in its list of failed
+// ones (+0x20675B9) is open. Only on the tested 5.0.17 code (no code search yet); same setting as the game bug guard.
+// Test builds: Ctrl+Alt+Shift+Home makes the stub pass over EVERY item while it is on (press again for off), so the
+// skip path runs with the game's real state: open the inventory, the figure should lose items, the game must not crash.
+#define IL_CODE   0x2067282u                         // the checked code: the lookup and the call
+#define IL_SITE   0x20672EFu                         // call +0x1FA9A60 (5 bytes)
+#define IL_RET    0x20672F4u                         // the call's return address
+#define IL_CALLEE 0x1FA9A60u                         // the function that reads r8 unchecked
+#define IL_FAULT  0x1FA9A95u                         // mov edi,[r8+0x54]: the players' crash
+#define IL_SKIP   0x20675E8u                         // the game's own end of the loop round
+static const unsigned char il_code[] = {             // +0x2067282 .. +0x20672F4 (ends with the call)
+    0x48,0x8b,0x07,0x49,0x63,0xcf,0x48,0x89,0x55,0x9f,0x44,0x8b,0x14,0x88,0x84,0xdb,
+    0x75,0x38,0x44,0x8b,0x82,0x48,0x01,0x00,0x00,0x33,0xc9,0x45,0x85,0xc0,0x74,0x2a,
+    0x4d,0x8b,0x4d,0x00,0x48,0x8b,0xda,0x48,0x89,0x55,0x9f,0x0f,0x1f,0x00,0x48,0x63,
+    0xc1,0x48,0x69,0xd0,0x98,0x00,0x00,0x00,0x46,0x39,0x54,0x0a,0x60,0x0f,0x84,0x8e,
+    0x01,0x00,0x00,0xff,0xc1,0x41,0x3b,0xc8,0x72,0xe4,0x45,0x33,0xc0,0x48,0x8b,0x5d,
+    0xaf,0x4c,0x8d,0x4d,0xbf,0x80,0x65,0xc3,0xf0,0x48,0x8d,0x55,0xdf,0xb8,0x01,0x00,
+    0x00,0x00,0xc6,0x44,0x24,0x20,0x00,0x48,0x8b,0xcb,0x89,0x45,0xbf,0xe8,0x6c,0x27,
+    0xf4,0xff };
+static const unsigned char il_skipcode[] = {         // +0x20675E8 .. +0x2067612: reload ecx, r10, rdi, clear the slot, next round
+    0x8b,0x0d,0xba,0x8e,0xc1,0x03,0x4c,0x8b,0x55,0x9f,0x48,0x8b,0x7d,0x67,0xc7,0x45,
+    0xe7,0x00,0x00,0x00,0x00,0x48,0xc7,0x45,0xdf,0x00,0x00,0x00,0x00,0x41,0xff,0xc7,
+    0x44,0x3b,0x7f,0x08,0x0f,0x82,0xde,0xfb,0xff,0xff };
+static const unsigned char il_callee[] = {           // +0x1FA9A60 .. +0x1FA9A99, up to and with the bad read (the first 5 bytes are not compared: another mod may hook there)
+    0x4c,0x89,0x4c,0x24,0x20,0x4c,0x89,0x44,0x24,0x18,0x55,0x53,0x56,0x57,0x41,0x54,
+    0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x8d,0x6c,0x24,0xe8,0x48,0x81,0xec,0x18,0x01,
+    0x00,0x00,0x45,0x33,0xff,0x49,0x8b,0xf1,0x4c,0x89,0x3a,0x49,0x8b,0xd8,0x44,0x89,
+    0x7a,0x08,0x4c,0x8b,0xf2,0x41,0x8b,0x78,0x54 };
+typedef struct { volatile LONG cnt, id, all; } IlData;   // skips, the last number not found (r10d), test: pass over all
+static IlData *g_il;                                 // NULL: the guard is not installed
+static const char *g_ilState = "not checked";        // for the crash log
+static unsigned char g_ilCall[5];                    // the call as the guard wrote it, to see if another mod changes it
+// The stub, at the start of m, with its data in the second page. At the call: r8 = the entry or 0, r10d = the number
+// looked up (set at +0x206728C, not changed after), [rsp] = +0x20672F4. Only flags change on the pass-on path.
+static int il_make_stub(unsigned char *m, void *callee, void *skip) {
+    IlData *d = (IlData *)(m + 0x1000);
+    static const unsigned char stub[] = {
+        0x80,0x3D,0,0,0,0,0x00,         //  0 cmp byte [rip+all],0   (test builds only ever set it)
+        0x75,0x13,                      //  7 jne 28
+        0x4D,0x85,0xC0,                 //  9 test r8,r8
+        0x74,0x0E,                      // 12 je 28
+        0xFF,0x25,0,0,0,0,              // 14 jmp [rip+0] -> the game's function (the 8 bytes at 20)
+        0,0,0,0,0,0,0,0,
+        0xF0,0xFF,0x05,0,0,0,0,         // 28 lock inc dword [rip+cnt]
+        0x44,0x89,0x15,0,0,0,0,         // 35 mov [rip+id],r10d
+        0x48,0x83,0xC4,0x08,            // 42 add rsp,8              (the return address: the game's call is not finished)
+        0xFF,0x25,0,0,0,0,              // 46 jmp [rip+0] -> the end of the loop round (the 8 bytes at 52; stub ends at 60)
+        0,0,0,0,0,0,0,0 };
+    memcpy(m, stub, sizeof stub);
+    memcpy(m + 20, &callee, 8); memcpy(m + 52, &skip, 8);
+    int ok = sg_rel(m + 2, m + 7, (void *)&d->all) && sg_rel(m + 31, m + 35, (void *)&d->cnt) && sg_rel(m + 38, m + 42, (void *)&d->id);
+    DWORD old;
+    ok = ok && VirtualProtect(m, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), m, 0x1000);
+    return ok;
+}
+#ifdef W3_CRASHTEST
+// Test builds: the real stub, called the way the game calls it, from a few bytes that stand in for the game's loop. With
+// an entry, the stand-in function must run and its answer come back; without one (or with "pass over all"), the
+// stand-in end of the round must be reached, with the stack as it was and the number counted.
+static void il_stubtest(void) {
+    static const unsigned char around[] = {
+        0x48,0x83,0xEC,0x28,            //  0 sub rsp,0x28
+        0x4D,0x8B,0xD1,                 //  4 mov r10,r9             (the number)
+        0xE8,0,0,0,0,                   //  7 call stub              (the 4 bytes at 8)
+        0x48,0x83,0xC4,0x28, 0xC3,      // 12 add rsp,0x28 / ret     (the function answered: rax)
+        0xB8,0x22,0x22,0,0,             // 17 the end of the round: mov eax,0x2222
+        0x48,0x83,0xC4,0x28, 0xC3,      // 22 add rsp,0x28 / ret
+        0xB8,0x11,0x11,0,0, 0xC3 };     // 27 the stand-in function: mov eax,0x1111 / ret
+    char fail[120] = "";
+    unsigned char *m = (unsigned char *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m) { memcpy(m + 128, around, sizeof around); sg_rel(m + 128 + 8, m + 128 + 12, m); }
+    if (!m || !il_make_stub(m, m + 128 + 27, m + 128 + 17)) lstrcpyA(fail, "the stub could not be made");
+    IlData *d = m ? (IlData *)(m + 0x1000) : NULL;
+    static const struct { int entry, all; } cases[] = { { 1, 0 }, { 0, 0 }, { 1, 1 }, { 0, 1 } };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0] && !fail[0]; i++) {
+        LONG before = d->cnt; d->all = cases[i].all; d->id = 0;
+        static unsigned char entry[0x98];
+        unsigned got = ((unsigned (*)(void *, void *, void *, ULONG_PTR))(void *)(m + 128))(NULL, NULL, cases[i].entry ? entry : NULL, 0xE3C);
+        int skip = !cases[i].entry || cases[i].all;
+        int ok = skip ? (got == 0x2222 && d->cnt == before + 1 && d->id == 0xE3C) : (got == 0x1111 && d->cnt == before && d->id == 0);
+        if (!ok) snprintf(fail, sizeof fail, "entry %s, pass over all %s: returned 0x%X, skips %ld, number 0x%lX",
+                          cases[i].entry ? "found" : "not found", cases[i].all ? "on" : "off", got, d->cnt - before, (unsigned long)d->id);
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
+    if (fail[0]) logf("item lookup guard: stub test FAILED - %s", fail);
+    else logf("item lookup guard: stub test passed (entry found and not found, pass over all on and off)");
+}
+#endif
+static void il_install(int wanted) {
+    if (!g_base) { g_ilState = "not this program"; return; }
+#ifdef W3_CRASHTEST
+    il_stubtest();
+#endif
+    unsigned char *site = g_base + IL_SITE;
+    int codeOk = readable(g_base + IL_CODE, sizeof il_code) && readable(g_base + IL_SKIP, sizeof il_skipcode)
+              && readable(g_base + IL_CALLEE, sizeof il_callee);
+    if (codeOk && memcmp(g_base + IL_CODE, il_code, sizeof il_code - 4)) codeOk = 0;               // all but the call's 4 bytes
+    if (codeOk && (memcmp(g_base + IL_SKIP, il_skipcode, sizeof il_skipcode)
+                   || memcmp(g_base + IL_CALLEE + 5, il_callee + 5, sizeof il_callee - 5))) codeOk = 0;
+    if (!codeOk) {
+        g_ilState = "off (not the tested 5.0.17 code)";
+        logf("item lookup guard: not installed - the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02); this guard has no code search yet", IL_CODE);
+        return;
+    }
+    int rel; memcpy(&rel, site + 1, 4);
+    const unsigned char *to = site + 5 + rel;
+    if (to != g_base + IL_CALLEE) {                  // the call was pointed elsewhere by another mod or add-on
+        g_ilState = "off (another mod or add-on had already changed the game's call)";
+        logf("item lookup guard: not installed - another mod or add-on changed the game's call at witcher3.exe+0x%X before W3CrashFix loaded (it now goes to %p). Patching over its change could break both, so the guard stays off", IL_SITE, (void *)to);
+        return;
+    }
+    if (!wanted) { g_ilState = "off (GameBugGuard=0)"; logf("item lookup guard: off (GameBugGuard=0 in W3CrashFix.ini) - the game's code is not touched"); return; }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g_ilState = "off (no memory near the game)"; logf("item lookup guard: not installed - no memory within 2 GB of the game"); return; }
+    unsigned char call[5] = { 0xE8 };
+    DWORD old;
+    if (!il_make_stub(m, g_base + IL_CALLEE, g_base + IL_SKIP) || !sg_rel(call + 1, site + 5, m)
+        || !VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &old)) {
+        g_ilState = "off (patching failed)";
+        logf("item lookup guard: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", IL_SITE, (void *)m, GetLastError());
+        return;
+    }
+    memcpy(site + 1, call + 1, 4);                   // only the call's target changes; the 0xE8 stays
+    VirtualProtect(site, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    memcpy(g_ilCall, site, 5);
+    g_il = (IlData *)(m + 0x1000);
+    g_ilState = "on";
+    logf("item lookup guard: on (experimental) - when the game looks up an item number that is not in the list, the call at witcher3.exe+0x%X is passed over instead of crashing at +0x%X (stub at %p); each skip is logged", IL_SITE, IL_FAULT, (void *)m);
+}
+static void il_watch(void) {                         // called by sg_watch: every 2 seconds and on the crash path
+    static LONG seen; static int changed;
+    if (!g_il) return;
+    if (!changed && memcmp(g_base + IL_SITE, g_ilCall, 5)) {
+        const unsigned char *p = g_base + IL_SITE;
+        changed = 1;
+        g_ilState = "changed by another mod or add-on after it was installed";
+        logf("item lookup guard: another mod or add-on changed the guard's call at witcher3.exe+0x%X after W3CrashFix installed it (bytes now %02X %02X %02X %02X %02X)",
+             IL_SITE, p[0], p[1], p[2], p[3], p[4]);
+        event_add("item lookup guard changed by another mod or add-on");
+    }
+    LONG n = g_il->cnt;
+    if (n == seen) return;
+    logf("item lookup guard: passed over an item number that was not in the list %ld time(s) since the last check (%ld this session), the last one %lu (0x%lX)%s - without the guard the game would most likely have crashed at witcher3.exe+0x%X",
+         n - seen, n, (unsigned long)(ULONG)g_il->id, (unsigned long)(ULONG)g_il->id, g_il->all ? " (TEST: every item is passed over)" : "", IL_FAULT);
+    if (!seen) event_add("item lookup guard passed over an unknown item number (%lu)", (unsigned long)(ULONG)g_il->id);
+    seen = n;
+}
 // Called every 2 seconds (watch_events) and on the crash path: one line per function that skipped since the last look.
 static void sg_watch(void) {
     static LONG seenA, seenB;
-    tl_watch(); ol_watch();
+    tl_watch(); ol_watch(); il_watch();
     if (!g_sg) return;
     // The guard's own jumps still in place? Another mod or add-on that hooks A or B after W3CrashFix replaces them
     // (see g_sgHookedFirst). Logged once; the guard may then not be called any more, or called by that mod's code.
@@ -1348,7 +2516,7 @@ static void sg_watch(void) {
         if (n == seenT[i]) continue;
         sg_caller(g_tg[i].last, c, sizeof c);
         logf("game bug guard: function %c (witcher3.exe+0x%X) got a bad slot %ld time(s) since the last check (%ld this session), the last one slot %lu%s, called from %s - turned into the game's own \"no slot\"",
-             tg_defs[i].letter, tg_defs[i].fn, n - seenT[i], n, (unsigned long)(ULONG)g_tg[i].slot, g_tg[i].slot ? " (too large: the experimental slot limit)" : "", c);
+             tg_defs[i].letter, (unsigned)(g_tgFound[i] - g_base), n - seenT[i], n, (unsigned long)(ULONG)g_tg[i].slot, g_tg[i].slot ? " (too large: the experimental slot limit)" : "", c);
         event_add("game bug guard skipped a bad slot (%c, %ld this session, last slot %lu)", tg_defs[i].letter, n, (unsigned long)(ULONG)g_tg[i].slot);
         seenT[i] = n;
     }
@@ -1366,11 +2534,13 @@ static LONG tg_total(void) {
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.7.0-5.0.17"
+#define W3CF_VERSION "3.8.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
 static volatile LONG g_crashed, g_noticed;
+static __thread int g_inPrevThis;   // task 33 r3: 1 while THIS thread is inside the hand-off to the game's handler (see crash_filter). Per-thread on purpose: round 2's process-wide g_inPrev flag knew THAT some thread was inside, not WHICH, so it wrongly answered a different thread's crash (case d) as if it were (a), and it could even be cleared by that other thread before our own re-entry (the loop in case a). __thread, not __declspec(thread): the toolchain (zig cc -> clang, x86_64-windows-gnu) ignores the MSVC form and silently makes it a plain global
+static volatile LONG g_guardCount;    // task 33: how often we put our filter back over a foreign one (the log counts it after a few lines)
 // The processor error retry (3.5.0, experimental; Onno, 5 Dec 2026: "a guard against this crash? possible?" - "if
 // there's a risk, it should obviously be off by default and the user should know ... the ini should have the info as
 // well as the readme" - "another entry in the ini for this, don't put it under the gamebugguard"). Known crash 2 is an
@@ -1597,6 +2767,25 @@ static void fmt_stack(const CONTEXT *start) {
     if (!g_crFiles[0]) lstrcpyA(g_crFiles, "none found");
 }
 
+// Stack overflow by one request that is too big (Havoc, 12 Dec 2026: "Yes, write both"). A player's 3.7.0 report: a
+// function of the game asked for 48 MB of stack at once, for a copy of a text whose length was wrong, while the whole
+// stack is 32 MB. The verdict blamed functions that keep calling each other, which was not true there. Such a request
+// goes through the compiler's stack check (__chkstk: the size is in rax), which touches the stack page by page:
+//     lea r10,[rsp+18h] / sub r10,rax / and r10w,0F000h ... mov byte ptr [r11],0    <- crashes here
+// It only counts when the code at the crash address is that last instruction, r10 is exactly what the sum gives, and the
+// size is larger than the thread's whole stack. Returns the size asked for (0 = not this case) and the size of the stack.
+static unsigned long long so_big_request(const CONTEXT *c, unsigned long long *total) {
+    static const unsigned char touch[4] = {0x41, 0xC6, 0x03, 0x00};
+    unsigned char code[4]; SIZE_T got = 0; MEMORY_BASIC_INFORMATION mi;
+    if (!g_crTib || !ReadProcessMemory(GetCurrentProcess(), (void *)(ULONG_PTR)c->Rip, code, sizeof code, &got) || got != sizeof code) return 0;
+    if (memcmp(code, touch, sizeof touch)) return 0;
+    DWORD64 top = c->Rsp + 0x18, want = c->Rax > top ? 0 : top - c->Rax;
+    if (c->R10 != (want & ~0xFFFULL)) return 0;
+    if (!VirtualQuery((void *)(ULONG_PTR)c->Rsp, &mi, sizeof mi) || (ULONG_PTR)g_crTib->StackBase <= (ULONG_PTR)mi.AllocationBase) return 0;
+    *total = (ULONG_PTR)g_crTib->StackBase - (ULONG_PTR)mi.AllocationBase;
+    return c->Rax > *total ? c->Rax : 0;
+}
+
 // ---------------------------------------------------------------- settings: W3CrashFix.ini
 // One readable file next to the mod instead of several small ones:
 //   [W3CrashFix]
@@ -1608,7 +2797,8 @@ static void fmt_stack(const CONTEXT *start) {
 //                              cost in Onno's test; see "GPU state")
 //   DefaultsSet=3              which defaults this file has been given (see load_settings); not a setting for users
 //   GameBugGuard=1             0 = the game bug guard is not installed (3.2.0; see "game bug guard"), and neither are the
-//                              texture list guard and the object list guard (3.5.0; see there)
+//                              texture list guard and the object list guard (3.5.0; see there), and the item lookup
+//                              guard (16 Dec 2026; see there)
 //   CrashDump=0                1 = a crash also writes W3CrashFix.crash.dmp, a Windows minidump (since 2.0.0; off by
 //                              default because it can hold bits of the game's memory; see "crash dump")
 //   CpuErrorRetry=0            1 = the processor error (known crash 2) is retried instead of crashing the game
@@ -1880,15 +3070,18 @@ static const struct { const char *key, *note; } g_notes[] = {
       "; paths with your Windows user name.\r\n"
       "; You choose whether to send it. Takes effect at the next game start.\r\n" },
     { "GameBugGuard",
-      "; GameBugGuard: 1 = W3CrashFix stops three known game bugs that can crash the game (default).\r\n"
+      // 3.8.0: a new first line ("blocks"), so the 3.7.0 note that called the list guards "tested game version only" is replaced.
+      "; GameBugGuard: 1 = W3CrashFix blocks four known game bugs that can crash the game (default).\r\n"
       "; 0 = off: the game's code is not touched. W3CrashFix.activity.log says whether the guards are\r\n"
       "; on, and when they step in.\r\n"
       "; One bug crashes the game right after loading. On the tested game version its guard also skips\r\n"
       "; slot numbers far too large for the game (experimental). If another mod has already changed the\r\n"
       "; same game code, this guard stays off, even with 1: the log says so.\r\n"
-      "; The other two (experimental, tested game version only): the game can overfill its list of\r\n"
-      "; textures (seen with very many mods) and its list of objects in the world (seen without mods).\r\n"
+      "; Two more (experimental): the game can overfill its list of textures (seen with very many\r\n"
+      "; mods) and its list of objects in the world (seen without mods).\r\n"
       "; What does not fit is left out; left-out textures can show as black trees or bushes.\r\n"
+      "; The fourth (experimental, tested game version only): the inventory screen can look up an item\r\n"
+      "; that is not in the game's list. That one item is then left out of Geralt's figure.\r\n"
       "; Takes effect at the next game start.\r\n" },
     { "CpuErrorRetry",
       // Shorter, with an example of when it helps (Onno, 10 Dec 2026: "you might be able to finish your boss
@@ -2093,12 +3286,6 @@ static int report_id_ok(const char *s, int *hex16) {
     static const char reserved[] = "1337testlulz";
     for (size_t i = 0; i + sizeof reserved - 1 <= n; i++)
         if (!_strnicmp(s + i, reserved, sizeof reserved - 1)) return 0;
-    // 3.4.0: the mod maker's names can't be used in a report id either, in any mix of capitals and small letters
-    // and anywhere in the id, so nobody's report can be taken for one of the maker's. Such an id returns 2: only
-    // test builds use it (with _1337testlulz added).
-    static const char maker[] = "havoc";
-    for (size_t i = 0; i + sizeof maker - 1 <= n; i++)
-        if (!_strnicmp(s + i, maker, sizeof maker - 1)) return 2;
     return 1;
 }
 static void load_report_id(void) {
@@ -2115,7 +3302,7 @@ static void load_report_id(void) {
     {
         char own[96]; int h16 = 0;
         ini_get(L"ReportId", own, sizeof own);
-        if (report_id_ok(own, &h16)) {          // 1, or 2 for the maker's own id
+        if (report_id_ok(own, &h16)) {
             snprintf(g_reportId, sizeof g_reportId, "%s_1337testlulz", own);
             ini_note_report_id();
             logf("report id: %s (TEST BUILD: the id from W3CrashFix.ini with _1337testlulz added; the ini keeps %s)", g_reportId, own);
@@ -2130,18 +3317,7 @@ static void load_report_id(void) {
 #endif
     char buf[96]; ini_get(L"ReportId", buf, sizeof buf);
     int hex16 = 0, ok = report_id_ok(buf, &hex16);
-    // An id holding a reserved name (ok == 2) is not used by released versions, but its line in W3CrashFix.ini is left as it is:
-    // a random id for this session only, no notice. The maker's own ini keeps his id for his test builds.
-    if (ok == 2) {
-        LARGE_INTEGER q2; QueryPerformanceCounter(&q2);
-        unsigned long long y = (unsigned long long)q2.QuadPart ^ ((unsigned long long)GetCurrentProcessId() << 32) ^ (unsigned long long)(ULONG_PTR)&y;
-        for (int i = 0; i < 2; i++) { y += 0x9E3779B97F4A7C15ULL; y = (y ^ (y >> 30)) * 0xBF58476D1CE4E5B9ULL; y = (y ^ (y >> 27)) * 0x94D049BB133111EBULL; y ^= y >> 31; }
-        snprintf(g_reportId, sizeof g_reportId, "%016llX", y);
-        logf("report id: %s (random, for this session only; the ReportId in W3CrashFix.ini is not usable and is left as it is)", g_reportId);
-        ini_note_report_id();          // only the explanation above the line: ini_shorten_notes takes out an old one (3.7.0)
-        return;
-    }
-    if (ok == 1) {
+    if (ok) {
         lstrcpyA(g_reportId, buf);
         // The mod itself (its log, the report page, the installer) never mentions that the id can be personalised
         // (Onno, 18 Nov 2026); only the note in W3CrashFix.ini does, see ini_note_report_id().
@@ -2428,6 +3604,32 @@ static DWORD WINAPI dred_switch_on(LPVOID held) {
     return 0;
 }
 
+// The instruction at the crash address, does it touch memory? (task 31, the second form of the processor error)
+// A read/write access violation on an instruction that CANNOT touch memory is the same processor error as the
+// "executing" form, only a different way for Windows to say it. We check with a short list of certain opcodes, not
+// with a decoder: every instruction not on the list counts as "may use memory" (the report stays as it is today).
+// Wrongly naming the processor is worse than missing a case, so the list only has what is certain.
+// Opcodes (all register<->memory ALU / test / mov): add 01 03, or 09 0B, and 21 23, sub 29 2B, xor 31 33,
+// cmp 39 3B, test 85, mov 89 8B. With a ModRM byte of C0 or higher both sides are registers (Mod = 11), so the
+// instruction cannot touch memory. Below C0 (Mod = 00, 01 or 10) one side is a memory operand and it CAN touch
+// memory -> not listed.
+// Optional REX prefix 40 to 4F first. A single-byte opcode (not here) has no ModRM and is never counted.
+// Reading goes through ReadProcessMemory, the same safe way as so_big_request, so it never faults on the crash path.
+static int cpu_no_memory(const void *ip) {
+    unsigned char b[3] = {0, 0, 0};
+    SIZE_T got = 0;
+    if (!ip || !ReadProcessMemory(GetCurrentProcess(), (void *)ip, b, sizeof b, &got) || got < 1) return 0;   // can't read it: may use memory
+    size_t op = 0;
+    if (b[0] >= 0x40 && b[0] <= 0x4F) { if (got < 2) return 0; op = 1; }   // REX prefix first, then the opcode
+    unsigned o = b[op];
+    static const unsigned char ok[15] = {0x31, 0x33, 0x01, 0x03, 0x29, 0x2B, 0x21, 0x23, 0x09, 0x0B, 0x39, 0x3B, 0x85, 0x89, 0x8B};
+    int on = 0;
+    for (unsigned i = 0; i < 15; i++) if (o == ok[i]) { on = 1; break; }
+    if (!on) return 0;
+    if (got < op + 2) return 0;          // need the ModRM byte that follows the opcode
+    return b[op + 1] >= 0xC0;           // both sides registers (Mod = 11): the instruction cannot touch memory
+}
+
 // Never inlined: its large stack frame must not become part of crash_filter, which also runs on a thread without stack.
 static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
@@ -2478,6 +3680,8 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     else logf("[CRASH] texture list guard: %s", g_tlState);
     if (g_ol) logf("[CRASH] object list guard: %s, largest %ld of %u places, skipped %llu time(s) this session (the same objects can count many times)", g_olState, g_ol->peak, g_olMax, g_olSkips);
     else logf("[CRASH] object list guard: %s", g_olState);
+    if (g_il) logf("[CRASH] item lookup guard: %s, passed over %ld unknown item number(s) this session%s", g_ilState, g_il->cnt, g_il->all ? " (TEST: every item was being passed over)" : "");
+    else logf("[CRASH] item lookup guard: %s", g_ilState);
     if (g_cpuRetry) { LONG r = g_cpuRetries; logf("[CRASH] processor error retry: on (CpuErrorRetry=1), retried %ld time(s) this session", (long)(r > W3CF_CPU_RETRY_MAX ? W3CF_CPU_RETRY_MAX : r)); }
 
     long long rva = g_base ? (long long)((unsigned char *)er->ExceptionAddress - g_base) : -1;
@@ -2491,12 +3695,25 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     // processor or to something outside the game, not to a mod. Recognised by what happened, inside witcher3.exe only
     // (a crash in a mod's file keeps the add-on verdict), so it works on every game version.
     ULONG_PTR imgSize = g_base ? ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->OptionalHeader.SizeOfImage : 0;
-    int cpuOdd = code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 && er->ExceptionInformation[0] == 8
-              && er->ExceptionInformation[1] != (ULONG_PTR)er->ExceptionAddress
-              && rva >= 0 && (ULONG_PTR)rva < imgSize;
+    // Known crash 2, the processor error, has two forms (task 31, the second from a player's log, 12 Dec 2026: "writing address
+    // 0x1 at witcher3.exe+0x1CFAE82, the bytes there 33 D2 = xor edx,edx"). cpuForm says which one, so the texts shown
+    // are true for both (see the known-crash text and retryTip below):
+    //   1 = the "executing" form: Windows says the processor tried to RUN code at another address. The retry applies.
+    //   2 = the read/write form: Windows says the processor READ or WROTE an address the instruction at the crash
+    //       address cannot touch. Named only when cpu_no_memory(crash address) is true, so an ordinary read/write
+    //       fault in game code (an instruction that DOES touch memory) keeps the add-on verdict. The retry does not
+    //       apply: crash_notice only retries form 1, and nobody knows whether retrying form 2 is safe.
+    int cpuForm = 0;
+    if (code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 && rva >= 0 && (ULONG_PTR)rva < imgSize) {
+        if (er->ExceptionInformation[0] == 8 && er->ExceptionInformation[1] != (ULONG_PTR)er->ExceptionAddress)
+            cpuForm = 1;
+        else if ((er->ExceptionInformation[0] == 0 || er->ExceptionInformation[0] == 1) && cpu_no_memory(er->ExceptionAddress))
+            cpuForm = 2;
+    }
 #ifdef W3_CRASHTEST
-    if (g_testCrash == 6) cpuOdd = code == EXCEPTION_ACCESS_VIOLATION;   // Ctrl+Alt+Shift+F6: raised outside witcher3.exe
+    if (g_testCrash == 6) cpuForm = code == EXCEPTION_ACCESS_VIOLATION ? 1 : 0;   // Ctrl+Alt+Shift+F6: form 1, raised outside witcher3.exe
 #endif
+    int cpuOdd = cpuForm != 0;
     // Known crash 3: the game could not create its picture output and stopped itself (see "the picture output" above).
     // Recognised by what happened, on every game version: a breakpoint inside witcher3.exe within 10 s after creating
     // the swap chain failed, with no success since. If the watch came too late to see it, the player's report that
@@ -2510,8 +3727,16 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     if (g_testCrash == 2) scBad = code == EXCEPTION_BREAKPOINT;          // Ctrl+Alt+Shift+F2: raised outside witcher3.exe
 #endif
     int ki = (rva >= 0 && code == EXCEPTION_BREAKPOINT && !strncmp(g_gpuState, "REMOVED", 7)) ? 0
-           : (g_sgKnown && code == EXCEPTION_ACCESS_VIOLATION && (rva == g_sgAF || rva == g_sgBF || (!g_sgSearched && rva == TG_C_FAULT))) ? 1
+           : (g_sgKnown && code == EXCEPTION_ACCESS_VIOLATION && (rva == g_sgAF || rva == g_sgBF || (!g_sgSearched && rva == TG_C_FAULT) || (g_sgSearched && g_tgCFault && rva == g_tgCFault))) ? 1
            : cpuOdd ? 2 : scBad ? 3 : -1;
+    // Known crashes 4 and 5 (Onno, 16 Dec 2026: "write the known-crash texts for both crashes"): two game bugs found in
+    // players' reports and read in the game's code (task 34; the study of +0x26D1B2A). Recognised by their addresses,
+    // on the game version they were read on (5.0.17, patch 5.02) only.
+    if (ki < 0 && g_base && code == EXCEPTION_ACCESS_VIOLATION
+        && ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->FileHeader.TimeDateStamp == W3_PATCH_502_TIMESTAMP) {
+        if (rva == IL_FAULT) ki = 4;                     // the inventory figure, an item not in the list
+        else if (rva == 0x26D1B2A) ki = 5;               // the saved state of a place, a value the reader can't read
+    }
     // The verdict. Since 3.0.0 W3CrashFix no longer has the descriptor heap fix (game patch 5.02 has it), so the verdict
     // no longer says whether this is "the crash W3CrashFix fixes"; the one bug it guards against since 3.2.0 (the game
     // bug guard) is told by known crash 1 below. It says three things:
@@ -2542,6 +3767,23 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
             logf("TEST: W3CF_TEST_KNOWN1=%s - this crash counts as known crash 1, game bug guard: %s", tk, g_sgState);
         }
     }
+    // The same for known crashes 4 and 5 (16 Dec 2026; Onno: "Add hook and build"): W3CF_TEST_KNOWN=4off / 4on / 4broken
+    // makes this crash count as known crash 4 with the item lookup guard off (GameBugGuard=0), on, or not working;
+    // W3CF_TEST_KNOWN=5 makes it known crash 5.
+    {
+        char tk[16] = "";
+        if (GetEnvironmentVariableA("W3CF_TEST_KNOWN", tk, sizeof tk) && tk[0]) {
+            static IlData fakeIl;
+            if (!strcmp(tk, "5")) ki = 5;
+            else {
+                ki = 4;
+                if (!strcmp(tk, "4on")) { g_il = &fakeIl; g_ilState = "on (test)"; }
+                else if (!strcmp(tk, "4broken")) { g_il = NULL; g_ilState = "off (patching failed: test)"; }
+                else { g_il = NULL; g_ilState = "off (GameBugGuard=0)"; }
+            }
+            logf("TEST: W3CF_TEST_KNOWN=%s - this crash counts as known crash %d, item lookup guard: %s", tk, ki, g_ilState);
+        }
+    }
 #endif
     // Known crash 1 with an add-on in the call stack (3.4.0; Onno, 4 Dec 2026: "if W3PtSlotFix.asi is in the
     // call stack it should be named. Not necessarily as a culprit, but it doesn't guard against this crash and our game
@@ -2569,7 +3811,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
                 snprintf(others + n, sizeof others - n, " W3CrashFix's game bug guard was off (GameBugGuard=0 in W3CrashFix.ini): turning it on "
                          "(GameBugGuard=1) is the next thing to try%s.", slot ? ", if it happens again also without W3PtSlotFix.asi for a test, since it sits on the way into the same game function" : "");
         }
-    } else if (g_crOthers[0] && (ki == 2 || ki == 3))
+    } else if (g_crOthers[0] && (ki == 2 || ki == 3 || ki == 4 || ki == 5))
         // 3.4.0 (pre-release check, 5 Dec 2026): known crash 2 points to the processor, so an add-on in the stack is
         // named without blaming it (the old sentence below said "most likely caused by another mod" next to "not a mod").
         // Known crash 3 the same: why the picture output failed is not known, and its tips name add-ons as one thing to try.
@@ -2593,12 +3835,13 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
                  "overlay or other add-on). This crash is most likely caused by another mod or add-on, not by the game itself: "
                  "the place to ask is the author of %s.", g_crOthers, strchr(g_crOthers, ',') ? "are" : "is",
                  strchr(g_crOthers, ',') ? "those files" : "that file");
-    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && ki != 1 && ki != 2 && ki != 3 && (g_modsFound > 0 || nOtherFiles > 1))
-        snprintf(others, sizeof others, " This game runs %d in-game mod(s) and %d other DLL or ASI file(s), so another mod or add-on is a likely "
+    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && ki != 1 && ki != 2 && ki != 3 && ki != 5 && (g_modsFound > 0 || nOtherFiles > 1 || g_managedFiles))
+        snprintf(others, sizeof others, " This game runs %d in-game mod(s) and %d other DLL or ASI file(s)%s, so another mod or add-on is a likely "
                  "cause. W3CrashFix cannot tell which one. Does the crash also happen without them? If not, the authors of those mods are the ones to ask.%s",
                  g_modsFound, nOtherFiles,
+                 g_managedFiles ? " that W3CrashFix can see, and probably more from a mod manager's own folder" : "",
                  // 3.7.0: how to find it. Only with two or more in-game mods: there is nothing to halve otherwise.
-                 g_modsFound < 2 ? "" : " To find out which one: switch off half of your mods and play. If the crash stays away, the cause "
+                 g_modsFound < 2 && !g_managedFiles ? "" : " To find out which one: switch off half of your mods and play. If the crash stays away, the cause "
                  "is probably in the half you switched off. Repeat with that half.");
     // A crash inside the graphics driver's file (3.5.0, see g_crDriver). Where it crashed is certain, why is not: a driver
     // also crashes on bad data from the game or a mod, so this names no culprit. It stands next to the sentences above and
@@ -2613,6 +3856,17 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     const char *so = code != EXCEPTION_STACK_OVERFLOW ? "" :
         " This was a stack overflow: a part of the game ran out of the memory it uses to keep track of which function called which. "
         "That usually happens when functions keep calling each other without end. It has nothing to do with how much memory the PC has.";
+    // One request larger than the whole stack: then it is certain that it was not functions calling each other.
+    static char soBig[640];
+    unsigned long long soTotal = 0, soAsked = code == EXCEPTION_STACK_OVERFLOW && ep->ContextRecord ? so_big_request(ep->ContextRecord, &soTotal) : 0;
+    if (soAsked) {
+        snprintf(soBig, sizeof soBig, " This was a stack overflow: one function asked for %llu KB (%llu MB) of stack memory at once, while this part of the "
+                 "game has %llu KB (%llu MB) of it in total. That can never fit, so the amount was probably wrong, for example because it came from damaged "
+                 "data. It has nothing to do with how much memory the PC has. If it happens while a save is loading, try another save. "
+                 "It can also help to let Steam, GOG or Epic check the game's files.",
+                 soAsked >> 10, soAsked >> 20, soTotal >> 10, soTotal >> 20);
+        so = soBig;
+    }
     snprintf(verdictBuf, sizeof verdictBuf, "%s%s%s%s%s",
              g_crOurs ? "W3CrashFix's own code is in the call stack of this crash, so it may be involved: please send this crash log."
              : stackKnown ? "There is no sign that W3CrashFix caused it: its own code is not at the crash address or in the call stack. "
@@ -2634,7 +3888,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     // Not on a modded game either (same test as the "another mod is a likely cause" sentence above): in-game mods never
     // show up in the call stack, so without this a crash on a game with 80 mods counted as unknown (a player's report,
     // 29 Nov 2026). Mod-related crashes are noted, not chased; a clean game is where an unknown crash matters.
-    int unknown = ki < 0 && !g_crOurs && g_crOthers[0] == 0 && !g_oldGame && !(g_modsFound > 0 || nOtherFiles > 1);
+    int unknown = ki < 0 && !g_crOurs && g_crOthers[0] == 0 && !g_oldGame && !(g_modsFound > 0 || nOtherFiles > 1 || g_managedFiles);
     int dumpOn = g_dumpWanted;
 #ifdef W3_CRASHTEST
     // Test hook (Onno, 30 Nov 2026: "is there a button to simulate an unknown crash?"): with UnknownCrashTest=1 in
@@ -2733,6 +3987,24 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
             "Update the graphics driver, or, if this began after a driver update, go back to the version before it.",
             "Try once without overlays, recording programs and add-ons such as ReShade.",
             "Please send this crash log with the Send button: its \"Picture output\" line can show the error code." } },
+        // Known crash 4 (16 Dec 2026): +0x1FA9A95, task 34; the item lookup guard is the answer. Tested in the game: the
+        // figure is Geralt's in the inventory. Its first tip depends on the guard (kTips below); this one is for it off.
+        { "The game crashed while it built Geralt's figure for the inventory screen. It looked up one of the items he wears, did not find "
+          "that item in its own list, and went on without checking. That is a bug in the game's own code. What puts the unknown item "
+          "there is not known: a mod that adds or changes items is possible, but the game should not crash on it.",
+          { "Turn on W3CrashFix's item lookup guard with GameBugGuard=1 in W3CrashFix.ini (the default): the game then leaves that one item out of the figure instead of crashing, and W3CrashFix writes a line in its log each time.",
+            "Load your last save again.",
+            "If you use mods that add or change items, try once without them.",
+            "Please send this crash log with the Send button: it helps to find out what puts the unknown item there." } },
+        // Known crash 5 (16 Dec 2026): +0x26D1B2A, studied in the game's code with a player's crash dump. No guard: there
+        // is no safe way past it, and the text says so.
+        { "The game crashed while it restored the saved state of a place, for example when you arrive after a fast travel. It read a value "
+          "that was stored in a form its save reader cannot handle, and went on without checking. That is a bug in the game itself: it has "
+          "been seen on games without mods. W3CrashFix cannot guard against it, because passing over that value would leave the rest of "
+          "the loading out of step.",
+          { "Load your last save again.",
+            "If it happens every time at the same place, try an older save.",
+            "Please send this crash log with the Send button: it helps to see when and where this happens." } },
     };
     // Known crash 1's second tip by what the guard was doing (3.4.0, pre-release check of 5 Dec 2026: the fixed
     // "Keep GameBugGuard=1 ... W3CrashFix then makes the game skip this read" was wrong when the guard was on, when
@@ -2749,6 +4021,10 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         else if (strncmp(g_sgState, "off (GameBugGuard=0)", 20))
             kTips[1] = "W3CrashFix's game bug guard was not working in this session: the \"game bug guard\" lines in the log say why.";
     }
+    if (ki == 4 && g_il)                                 // the guard was on, so the game got there another way
+        kTips[0] = "W3CrashFix's item lookup guard was on, but this crash reached the same game function by another way, which the guard does not watch.";
+    else if (ki == 4 && strncmp(g_ilState, "off (GameBugGuard=0)", 20))
+        kTips[0] = "W3CrashFix's item lookup guard was not working in this session: the \"item lookup guard\" lines in the log say why.";
     // Known crash 0 with INVALID_CALL or ACCESS_DENIED (3.7.0; Havoc, 12 Dec 2026: "Yes, correct it"): Windows then says that a
     // request to the graphics card was not allowed, so "a matter of the driver or the hardware, a mod cannot prevent it"
     // would contradict the GPU state line. Who sent the request is not known, and the text says so.
@@ -2759,10 +4035,26 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
                 "sent that request: W3CrashFix cannot tell which.";
         int t = 0;
         kTips[t++] = "Play once without mods and without add-ons such as ReShade, overlays and recording programs. If the crash stays away, one of them is the likely cause.";
-        if (g_modsFound > 1)
+        if (g_modsFound > 1 || g_managedFiles)
             kTips[t++] = "To find out which mod: switch off half of your mods and play. If the crash stays away, the cause is probably in the half you switched off. Repeat with that half.";
         kTips[t++] = "Update the graphics driver.";
         while (t < 4) kTips[t++] = NULL;
+    }
+    // Known crash 2, the read/write form (task 31, a player's log, 12 Dec 2026): Windows says the processor READ or WROTE an
+    // address (0x1 in that report) that the instruction at the crash address cannot touch, so the table text above
+    // ("tried to run code at another address") is not what was reported here. Same known crash, same verdict, same
+    // tips: only the "what Windows said" sentence is true in one form or the other, so it is swapped here. The old
+    // form's table text is left unchanged.
+    if (ki == 2 && cpuForm == 2) {
+        kWhat = (er->ExceptionInformation[0] == 1)
+              ? "The processor reported an error that the game's code at the crash address cannot cause: Windows says the "
+                "processor tried to write to an address the instruction at the crash address cannot touch (that instruction "
+                "uses no memory at all). It points to the processor (an overclock, an undervolt, memory settings or heat) or "
+                "to a program outside the game, not to a mod."
+              : "The processor reported an error that the game's code at the crash address cannot cause: Windows says the "
+                "processor tried to read from an address the instruction at the crash address cannot touch (that instruction "
+                "uses no memory at all). It points to the processor (an overclock, an undervolt, memory settings or heat) or "
+                "to a program outside the game, not to a mod.";
     }
     const char *gpuTip = ki != 0 ? NULL
         : g_dredOn ? "The \"GPU state\" line of the crash log says why Windows stopped the graphics card and which work it had not finished."
@@ -2770,9 +4062,11 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     // Known crash 2 and the processor error retry (3.5.0; Onno, 5 Dec 2026: "add the tip to the report page too"):
     // the report names the experimental setting, off by default, with its risk in the same sentence; it never asks
     // to switch it on. With the retry on, it says how often it stepped in before this crash.
+    // The retry is for the "executing" form (cpuForm == 1) only (task 31): crash_notice retries that form alone, and
+    // nobody knows whether letting the game carry on after the read/write form is safe. So the tip is not shown for it.
     static char retryTip[400];
     retryTip[0] = 0;
-    if (ki == 2) {
+    if (ki == 2 && cpuForm == 1) {
         LONG rn = g_cpuRetries; if (rn > W3CF_CPU_RETRY_MAX) rn = W3CF_CPU_RETRY_MAX;
         if (!g_cpuRetry)
             snprintf(retryTip, sizeof retryTip, "Experimental, off by default: with CpuErrorRetry=1 in W3CrashFix.ini, W3CrashFix lets the game carry on after this "
@@ -2804,7 +4098,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     if (g_failedGone) snprintf(gone, sizeof gone, " (%lld after the graphics card dropped out: these can be a result of the drop-out)", g_failedGone);
     // The summary is written in three parts: the lines above the mods, the mods list (which can be long, see
     // g_modNames), and the lines below it.
-    char head[448], mods[96];
+    char head[448], mods[96], managed[200] = "";
     // Date and time of the crash (Onno, 18 Nov 2026). The log lines only carry the time of day, so without this an old
     // crash log could not be told from a new one (a player sent the same log twice; a later crash the mod did not catch
     // leaves the old file in place). The report page uses the same moment for its "older crash" notice.
@@ -2816,7 +4110,8 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     unsigned long long crashMs = ((((unsigned long long)cft.dwHighDateTime << 32) | cft.dwLowDateTime) - 116444736000000000ULL) / 10000ULL;
     snprintf(head, sizeof head, "W3CrashFix crash report\r\nCrashed at: %s (this PC's time)\r\nMod: %s (%s)\r\nReport id: %s\r\n",
              when, "W3CrashFix " W3CF_VERSION, g_flavor, g_reportId);
-    if (g_modsFound) snprintf(mods, sizeof mods, "In-game mods (%d): ", g_modsFound); else lstrcpyA(mods, "In-game mods: ");
+    if (g_modsFound) snprintf(mods, sizeof mods, "In-game mods (%d): ", g_modsFound); else lstrcpyA(mods, g_managedFiles ? "In-game mods in the game folder: " : "In-game mods: ");
+    if (g_managedFiles) snprintf(managed, sizeof managed, "Mod manager: %d file(s) loaded from a \"mods\" folder outside the game folder, so the list of in-game mods may not be complete\r\n", g_managedFiles);
     snprintf(g_crSum, sizeof g_crSum,
              "Game: %s\r\n"
              "Crash: exception 0x%08lX (%s%s) at %s\r\n"
@@ -2830,12 +4125,13 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
              "Picture output: %s\r\n"
              "Game settings: %s\r\n"
              "Other DLL and ASI files: %s\r\n"
+             "%s"
              "Descriptor heaps: %lld live + %lld sampler (peak %lld + %lld), %lld failed creations%s\r\n"
              "Memory: %s\r\n"
              "Verdict: %s\r\n%s%s",
              g_oldGame ? "older than patch 5.02 (please update the game)" : "patch 5.02 or newer",
              (unsigned long)code, exc_name(code), detail, at, g_crRegs, g_crStack, g_crFiles,
-             (unsigned long)((GetTickCount() - g_t0) / 60000), evs, g_adapterName, g_gpuState, scState, g_gameSettings, g_otherFiles,
+             (unsigned long)((GetTickCount() - g_t0) / 60000), evs, g_adapterName, g_gpuState, scState, g_gameSettings, g_otherFiles, managed,
              g_live[0][1], g_live[1][1], g_peakSv[0], g_peakSv[1], g_failed, gone,
              mem, verdict, knownLine, test);
 
@@ -2853,12 +4149,36 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         put(f, head); put(f, mods); put(f, g_modNames);
         if (g_modsLeftOut) { char more[96]; snprintf(more, sizeof more, ", and %d more (too many to list)", g_modsLeftOut); put(f, more); }
         put(f, "\r\n"); put(f, g_crSum); put(f, "\r\n---------------- full log of the crashed session ----------------\r\n");
-        lstrcpyW(src, g_dir); lstrcatW(src, L"W3CrashFix.activity.log");
-        HANDLE in = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-        if (in != INVALID_HANDLE_VALUE) {
-            DWORD got, w;
-            while (ReadFile(in, g_crBuf, sizeof g_crBuf, &got, NULL) && got) WriteFile(f, g_crBuf, got, &w, NULL);
-            CloseHandle(in);
+        // This session's log (task 31): a second game start renames this file, so the NAME points at the other
+        // game's log while a HANDLE still points at THIS game's file - so read through the handle, not a name.
+        // Each read carries its own offset (OVERLAPPED), so a line another thread appends in the meantime cannot
+        // yank the copy forward. (A positioned read on this synchronous handle DOES update g_log's file pointer -
+        // the ReadFile docs: "the system updates the OVERLAPPED offset and the file pointer before ReadFile returns" -
+        // but that is harmless: the handle is FILE_APPEND_DATA, so every write goes to the END of the file no matter
+        // where the pointer is, and a seek back is unnecessary.)
+        // Fallback: if the handle is not usable (missing, or the first read through it fails and copies nothing),
+        // open the file by name - the only lead left.
+        SIZE_T total = 0;
+        if (g_log != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER off; off.QuadPart = 0;
+            for (;;) {
+                OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+                ov.Offset = (DWORD)off.QuadPart; ov.OffsetHigh = (DWORD)(off.QuadPart >> 32);
+                DWORD got = 0;
+                if (!ReadFile(g_log, g_crBuf, sizeof g_crBuf, &got, &ov) || !got) break;
+                DWORD w; WriteFile(f, g_crBuf, got, &w, NULL);
+                total += got;
+                off.QuadPart += got;
+            }
+        }
+        if (!total) {
+            lstrcpyW(src, g_dir); lstrcatW(src, L"W3CrashFix.activity.log");
+            HANDLE in = CreateFileW(src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+            if (in != INVALID_HANDLE_VALUE) {
+                DWORD got, w;
+                while (ReadFile(in, g_crBuf, sizeof g_crBuf, &got, NULL) && got) WriteFile(f, g_crBuf, got, &w, NULL);
+                CloseHandle(in);
+            }
         }
         CloseHandle(f);
     }
@@ -3109,12 +4429,42 @@ static __attribute__((noinline)) void so_hand_over(EXCEPTION_POINTERS *ep) {
     }
 }
 // Top-level filter: runs when nothing else handled the exception, i.e. the game is really crashing.
+// First entry (g_crashed 0 -> 1): report, then hand over to the game's own crash reporter (if one was saved) once.
+// A second entry (g_crashed already 1) is a re-entry through the chain - never a second report (g_crashed stops
+// that). The old code ended every entry, re-entry included, in "return g_prevFilter(ep)", so a handler that saved
+// ours and calls us back could go round in circles (in Onno's real game the crashes came through without that, but
+// the structure allowed it). Round 3: the re-entry is recognised per-thread (g_inPrevThis, a __thread flag), not
+// process-wide. Every hand-off sets THIS thread's flag to 1 before calling the game's handler and clears
+// it to 0 after, so a re-entry knows not only that we are inside a call of the game's handler but that it is OUR
+// own thread that is inside: a re-entry on that same thread comes from inside the hand-off (case a) and answers
+// "I have nothing to add" (EXCEPTION_CONTINUE_SEARCH, the same as when no other handler was saved) without calling
+// it again - that ends the chain. A re-entry on a different thread is a new crash of its own (cases b/c/d) and still
+// gets the game's reporter's turn. Round 2's process-wide flag knew THAT some thread was inside, not WHICH, so it
+// answered a different thread's crash (d) as (a), and could even be cleared by that thread before our own re-entry.
+// The four ways to get here:
+//   (a) the game's handler calls ours back after our hand-off -> this thread's flag is 1 (we are inside our own
+//       hand-off): nothing to add, do not call the game's handler again (this is what ends the chain);
+//   (b) our own report crashed, same thread, before the hand-off -> this thread's flag is 0: hand over to the
+//       game's handler as on the first entry, so the player still gets the game's own reporter (the old code's
+//       behaviour in this case; if the game's handler calls us back, (a) ends the chain);
+//   (c) another thread of the game crashes while the first is still writing (for a stack overflow that can be our
+//       own report thread) -> this thread's flag is 0: the game's handler gets its turn; the half-written report is
+//       left on disk and the process ends when the game's handler ends it;
+//   (d) the first thread has finished the report and is inside the game's handler (busy writing its own dump) when a
+//       second thread crashes -> round 2's process-wide flag was 1, so the second thread was answered as (a)
+//       ("nothing to add") and lost the game's reporter's turn; now the flag is per-thread, so the second thread's
+//       flag is 0 and its crash is handed over as (b)/(c), and the first thread's flag is still 1, so if its own
+//       handler calls it back it is still answered as (a) (no loop).
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     if (InterlockedExchange(&g_crashed, 1) == 0) {
         if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW && g_soReady) so_hand_over(ep);
         else crash_report(ep);
+        if (g_prevFilter) { g_inPrevThis = 1; LONG r = g_prevFilter(ep); g_inPrevThis = 0; return r; }   // let the game's own crash reporter run too (once)
+        return EXCEPTION_CONTINUE_SEARCH;   // nothing else was saved: end here
     }
-    return g_prevFilter ? g_prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;   // let the game's own crash reporter run too
+    if (g_inPrevThis) return EXCEPTION_CONTINUE_SEARCH;   // (a): THIS thread is inside its own hand-off and the game's handler called us back - nothing to add, do not run it again
+    if (g_prevFilter) { g_inPrevThis = 1; LONG r = g_prevFilter(ep); g_inPrevThis = 0; return r; }   // (b)/(c)/(d): the report crashed, or another thread crashed while the first is still in the handler - the game's reporter still gets its turn
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 // First notice of a serious-looking exception, before anyone had a chance to handle it. Only logs a line (at most
 // five per session): if the game's crash reporter ends the process itself, this line is what remains.
@@ -3161,15 +4511,55 @@ static LONG CALLBACK crash_notice(EXCEPTION_POINTERS *ep) {
 // Every check now puts ours in front again: a new registration first, then the old one removed, so there is no moment
 // without it. Ours only decides for the processor error with CpuErrorRetry=1; every other exception still goes on to
 // the game's handler unchanged (crash_notice returns "go on searching").
+// Task 33: the game's handler came back over ours between the checks, so a crash in that gap (Onno's 15 Dec 2026, the
+// 22nd second of the game) reached the game's handler only - crash_notice logged the first notice but crash_filter never
+// ran, and there was no report. It is checked now on every 2 s check from the mod's start (guard_watch), not once per
+// 30 s. A check must never put our filter back while a crash is being handled, so this is guarded here (g_crashed), not
+// left to the caller. A handler that keeps coming back is logged a few times and then only counted, so the log does not
+// fill up. The vectored handler is added before the old one is removed, so there is never a moment without it.
+// Task 33 r2: guard_watch and init can call this at once, so the re-assert is done under a lock that a second thread
+// skips (it is doing the same work), not a lock it waits on (see the lock, below).
 static PVOID g_vehH;
+static SRWLOCK g_guardLk = SRWLOCK_INIT;   // task 33 r2: one re-assert at a time (see guard_filter)
 static void guard_filter(int quiet) {
+    if (g_crashed) return;   // a crash is being handled: do not put either handler in front again
+    // Two threads call this now (the 2 s check and init). Without a lock both can be in the VEH re-registration at
+    // once, and the interleaving "A adds, B adds, A removes the old, B removes A" leaves crash_notice registered
+    // twice - so it runs twice per exception, doubling the processor-error retry count (the limit of 3 is reached
+    // after ~1.5 errors, with two "retried" lines per error) and the first-notice count. The other thread is doing
+    // this exact re-assert, so a thread that finds the lock held skips it instead of waiting: nothing is missed, and
+    // it can never hang (we never wait on it, and the crash thread never holds it - it is in crash_filter, not here).
+    if (!TryAcquireSRWLockExclusive(&g_guardLk)) return;
+    if (g_crashed) { ReleaseSRWLockExclusive(&g_guardLk); return; }   // a crash started while we were skipping
     LPTOP_LEVEL_EXCEPTION_FILTER p = SetUnhandledExceptionFilter(crash_filter);
     if (p != crash_filter) {
         g_prevFilter = p;
-        if (!quiet) logf("crash handler: installed again in front of another handler (%p)", (void *)p);
+        if (!quiet) {
+            LONG n = InterlockedIncrement(&g_guardCount);
+            if (n <= 3)
+                logf("crash handler: installed again in front of another handler (%p)", (void *)p);
+            else if (n == 4)
+                logf("crash handler: the other handler keeps coming back (3 times logged so far) - not written for each time now, only the count");
+            else if (n % 30 == 4)
+                logf("crash handler: still in front of the other handler (%ld times so far)", (long)n);
+        }
     }
+    // crash_notice first in line: ours only decides for the processor error with CpuErrorRetry=1; every other
+    // exception goes on to the game's handler unchanged (it returns "go on searching"). Added before the old one is
+    // removed, so there is never a moment without it.
     PVOID h = AddVectoredExceptionHandler(1, crash_notice);
     if (h) { if (g_vehH) RemoveVectoredExceptionHandler(g_vehH); g_vehH = h; }
+    ReleaseSRWLockExclusive(&g_guardLk);
+}
+// Task 33: the game's handler came back over ours between the 30 s checks, so the top-level filter was the game's at
+// crash time and no report was made (Onno, 15 Dec 2026, the 22nd second of the game). Re-assert ours on a short clock
+// from the mod's start, also while init is still waiting for D3D12. guard_filter does the re-assert (and is a no-op
+// once a crash is being handled), so this thread only paces it. After a crash it keeps running but does nothing (one
+// Sleep and one early return per tick); it ends with the process.
+static DWORD WINAPI guard_watch(LPVOID unused) {
+    (void)unused;
+    for (;;) { Sleep(2000); guard_filter(0); }
+    return 0;
 }
 
 #ifdef W3_CRASHTEST
@@ -3185,6 +4575,8 @@ static __attribute__((noinline)) int so_deep(unsigned n) {
     b[n % sizeof b] = (char)n;
     return g_deepStop ? 0 : so_deep(n + 1) + b[n % sizeof b];
 }
+// PageDown (known crash 5): the game's reader of saved state that "reads" a flag byte with bit 4 (see kc5_read).
+static void kc5_read(void *file, void *buf, unsigned n) { (void)file; if (n) *(unsigned char *)buf = 4; }
 static DWORD WINAPI crash_keys(LPVOID unused) {
     (void)unused;
     for (;;) {
@@ -3298,6 +4690,54 @@ static DWORD WINAPI crash_keys(LPVOID unused) {
             Sleep(1000);                                     // one key press, one call
             g_testCrash = 0;
         }
+        // PageUp / PageDown (16 Dec 2026; Onno: "test in game"): the two game bugs of known crashes 4 and 5, for real, in
+        // the game's own code (the build test can only pretend, with W3CF_TEST_KNOWN). Only on the 5.0.17 code they
+        // were read on. PageUp calls +0x1FA9A60 with no item (r8 = 0), as the inventory figure does when an item is not
+        // found: it crashes at +0x1FA9A95. Called directly, so the item lookup guard (which sits at the game's call) is
+        // not in the way, and the report says it was on but the crash came another way. PageDown calls +0x26D1AB0 with a
+        // made-up reader of saved state: file version 0xA4, reading, a flag byte with bit 4, and the game's own "no
+        // memory block" answer (+0x31CDB0: xor eax,eax / ret), so it crashes at +0x26D1B2A reading 0x0.
+        int kUp = (GetAsyncKeyState(VK_PRIOR) & 0x8000) != 0, kDn = (GetAsyncKeyState(VK_NEXT) & 0x8000) != 0;
+        if ((kUp || kDn) && InterlockedCompareExchange(&g_testCrash, 12, 0) == 0) {
+            const char *key = kUp ? "PageUp" : "PageDown";
+            IMAGE_NT_HEADERS64 *nt = g_base ? (IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew) : NULL;
+            static const unsigned char f5[] = { 0x4c,0x8b,0xdc,0x53,0x55,0x41,0x54,0x41,0x57,0x48,0x83,0xec,0x68,0x32,0xc0,0x49,0x8b,0xe9,0x41,0x81,0x78,0x0c,0x9e,0x00,0x00,0x00 };
+            static const unsigned char nomem[] = { 0x33,0xc0,0xc3 };
+            if (!nt || nt->FileHeader.TimeDateStamp != W3_PATCH_502_TIMESTAMP || !readable(g_base + 0x26D1AB0, sizeof f5) || !readable(g_base + 0x31CDB0, 3)
+                || memcmp(g_base + IL_CALLEE + 5, il_callee + 5, sizeof il_callee - 5) || memcmp(g_base + 0x26D1AB0, f5, sizeof f5) || memcmp(g_base + 0x31CDB0, nomem, 3)) {
+                logf("TEST: Ctrl+Alt+Shift+%s - this is not the 5.0.17 game code the two game bugs were read on; nothing done", key);
+                Sleep(1000); g_testCrash = 0; continue;
+            }
+            static unsigned char out[0x40], data[0x400];
+            if (kUp) {
+                logf("TEST: Ctrl+Alt+Shift+PageUp - calling the game's function at witcher3.exe+0x%X with no item, as the inventory figure does: the game should crash now at +0x%X (known crash 4)", IL_CALLEE, IL_FAULT);
+                ((void (*)(void *, void *, void *, void *))(void *)(g_base + IL_CALLEE))(data, out, NULL, data);
+            } else {
+                static void *vt[16];
+                static struct { void **vt; DWORD flags, ver; unsigned char rest[0x40]; } file;
+                vt[1] = (void *)kc5_read; vt[9] = (void *)(g_base + 0x31CDB0);
+                file.vt = vt; file.flags = 2; file.ver = 0xA4;
+                logf("TEST: Ctrl+Alt+Shift+PageDown - calling the game's function at witcher3.exe+0x26D1AB0 with a reader of saved state that has no memory block: the game should crash now at +0x26D1B2A (known crash 5)");
+                ((void (*)(void *, void *, void *, void *))(void *)(g_base + 0x26D1AB0))(data, NULL, &file, data);
+            }
+            logf("TEST: the call returned, the game did not crash");
+            Sleep(1000); g_testCrash = 0;
+        }
+        // Home (item lookup guard, 16 Dec 2026): "pass over every item" on / off. The game's real call then takes the
+        // guard's skip path for every item, with the game's real registers and stack, so the path is tested without
+        // waiting for the rare unknown number. Open the inventory with it on: the preview figure should lose items (if
+        // our reading of the subject is right) and the game must not crash; the log counts every skip. Test with a save
+        // that does not matter.
+        static int homeDown;
+        int home = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
+        if (home && !homeDown) {
+            if (!g_il) logf("TEST: Ctrl+Alt+Shift+Home - the item lookup guard is not on (%s); nothing done", g_ilState);
+            else {
+                g_il->all = !g_il->all;
+                logf("TEST: Ctrl+Alt+Shift+Home - the item lookup guard now passes over %s", g_il->all ? "EVERY item (open the inventory: the figure may lose items, the game must not crash; press again for off)" : "only unknown item numbers again (normal)");
+            }
+        }
+        homeDown = home;
         // F6 (3.4.0; known crash 2, the processor error): an access violation is raised with the parameters a
         // player's report had ("executing", at an address that is not the crash address). The real one happens inside
         // witcher3.exe; this one is raised from here, so for this key the "inside witcher3.exe" check is skipped and the
@@ -3768,7 +5208,9 @@ static DWORD WINAPI license_thread(LPVOID unused) {
 const char *W3CrashFixVersion(void) { return "W3CrashFix " W3CF_VERSION " for The Witcher 3: Wild Hunt Remastered (DX12)"; }
 
 static HANDLE open_log(const wchar_t *path) {
-    return CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+    // GENERIC_READ (task 31): the crash report reads THIS session's log through this same handle, not by file
+    // name (a second game start renames the file). FILE_APPEND_DATA keeps the next write at the end either way.
+    return CreateFileW(path, GENERIC_READ | FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
@@ -4089,10 +5531,16 @@ static void start_work(void) {
 #endif
     tl_install(strcmp(sgv, "0") != 0, tlTest);
     ol_install(strcmp(sgv, "0") != 0, olTest);
+    il_install(strcmp(sgv, "0") != 0);                   // the item lookup guard (see there), same setting
     so_prepare();                                        // the report thread for a stack overflow, before the handler that uses it
-    guard_filter(1);                                     // also adds crash_notice, first in line (and again at every check)
+    guard_filter(1);                                     // installs ours; crash_notice first in line
+    {                                                    // task 33: re-assert ours every 2 s (see guard_watch), also while init waits
+        HANDLE gw = CreateThread(NULL, 0, guard_watch, NULL, 0, NULL);
+        if (gw) CloseHandle(gw);
+        else logf("crash handler: the 2 s check could not be started (error %lu) - the handler is only re-checked every 30 s", GetLastError());
+    }
 #ifdef W3_CRASHTEST
-    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F1 = stack overflow, F2 = no picture output, F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer");
+    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F1 = stack overflow, F2 = no picture output, F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer, Home = the item lookup guard passes over every item (on / off), PageUp / PageDown = the game bugs of known crashes 4 / 5");
     HANDLE k = CreateThread(NULL, 0, crash_keys, NULL, 0, NULL);
     if (k) CloseHandle(k);
 #endif
@@ -4176,6 +5624,33 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         game_version();
         start_work();
 #endif
+    }
+    if (reason == DLL_PROCESS_DETACH && r != NULL) {
+        // One last line when the game's own process ends (task 31: the log used to stop whether the player quit or
+        // something cut the game off, and the two looked the same). r is non-NULL when the process is ending
+        // (NULL means FreeLibrary or a failed load, which must not get a line). Active copy only (the passive one
+        // never set g_flavor), and this session did not already report a crash (g_crashed is set in crash_filter).
+        // Windows has already stopped the other threads, one may have held a lock - so one WriteFile to the handle
+        // that is still open: no waiting, no locks, no heap, no C runtime, and the timestamp is written by hand
+        // (logf calls snprintf, which is not safe here). This line does not prove a normal close (a game that
+        // stops itself after an error also gets here), but its absence does not prove a crash.
+        if (g_log != INVALID_HANDLE_VALUE && g_flavor[0] && !g_crashed) {
+            static const char end[] = "game closed: the game process ended";
+            char buf[160]; int n = 0;
+            SYSTEMTIME st; GetLocalTime(&st);
+            unsigned long up = (GetTickCount() - g_t0) / 1000; if (up > 99999) up = 99999;
+            int d[6] = {st.wHour / 10, st.wHour % 10, st.wMinute / 10, st.wMinute % 10,
+                        st.wSecond / 10, st.wSecond % 10};
+            for (int i = 0; i < 6; i++) { buf[n++] = (char)('0' + d[i]); if (i == 1 || i == 3) buf[n++] = ':'; }
+            buf[n++] = ' '; buf[n++] = '+';                        // same prefix as logf: " HH:MM:SS +"
+            int fs = n; for (int i = 0; i < 5; i++) buf[fs + i] = ' ';   // a 5-wide field, right-aligned like logf
+            unsigned long u = up; int col = fs + 4;                 // fill the field from the right (n stays put)
+            do { buf[col--] = (char)('0' + u % 10); u /= 10; } while (u && col >= fs);   // at least one digit, so up=0 gives "    0" like logf
+            n = fs + 5; buf[n++] = 's'; buf[n++] = ' '; buf[n++] = ' ';   // literal "s" + two spaces, as in logf's "+%5lus  "
+            for (const char *p = end; *p; p++) buf[n++] = *p;
+            buf[n++] = '\r'; buf[n++] = '\n';
+            DWORD w; WriteFile(g_log, buf, n, &w, NULL);
+        }
     }
     return TRUE;
 }

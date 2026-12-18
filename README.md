@@ -1,10 +1,10 @@
 # W3CrashFix
 
-**Stops three known bugs in The Witcher 3: Wild Hunt Remastered from crashing the game, and helps you find out why it crashed when something else goes wrong.**
+**Stops four known bugs in The Witcher 3: Wild Hunt Remastered from crashing the game, and helps you find out why it crashed when something else goes wrong.**
 
-- **It blocks three crash bugs in the game.** Two of the three guards are still experimental.
+- **It blocks four crash bugs in the game.** Three of the four guards are still experimental.
 - **It explains other crashes.** After a crash, a page opens that says what crashed and, where it can tell, why: another mod, the graphics card, the processor or the game itself.
-- **It is careful with your game and your data.** It changes no game files and no scripts. It changes the running game only in memory, only for its guards (one setting, `GameBugGuard`, switches all three off). It never connects to the internet. A report is only sent if you send it yourself.
+- **It is careful with your game and your data.** It changes no game files and no scripts. It changes the running game only in memory, only for its guards (one setting, `GameBugGuard`, switches all four off). It never connects to the internet. A report is only sent if you send it yourself.
 
 For game version 5.02 or newer, in DirectX 12 mode, from any store.
 
@@ -14,11 +14,11 @@ For game version 5.02 or newer, in DirectX 12 mode, from any store.
 - **Recommended:** the ASI version with Ultimate ASI Loader (the only loader we test with), placed directly in `bin\x64_dx12`, not in a subfolder. The standalone `dinput8.dll` version is only for players without an ASI loader; it clashes with other mods that bring their own `dinput8.dll` (the script extender or Script Compilation Window Restored, for example).
 - **Files:** the settings (`W3CrashFix.ini`), the activity log and the report page sit next to the mod. Crash logs go in the folder `W3CrashFix crash report` there.
 - **The report:** names a crash's cause when it knows it. With other mods it says another mod is a likely cause, not which one; it names a file only if that file is in the call stack of the crash.
-- **The guards:** on by default. The game bug guard switches on where it finds the game's two functions; its ten extra places and the two list guards need the code of game version 5.0.17.
+- **The guards:** on by default. The game bug guard, its ten extra places and the two list guards switch on where they find the game's code; the item lookup guard needs the code of game version 5.0.17.
 - **Experimental and off by default:** `CpuErrorRetry`, which lets the game carry on after a processor error. It has a risk.
-- **What it changes:** no game files. It changes the running game in memory, only to stop three known game bugs; `GameBugGuard=0` in `W3CrashFix.ini` switches all three guards off together.
+- **What it changes:** no game files. It changes the running game in memory, only to stop four known game bugs; `GameBugGuard=0` in `W3CrashFix.ini` switches all four guards off together.
 
-**On this page:** [Quick start](#quick-start) · [The three game bugs](#the-three-game-bugs-it-blocks) · [When the game crashes](#when-the-game-crashes) · [Crashes it can't prevent](#crashes-it-cant-prevent-and-what-may-help) · [Questions](#questions) · [Installation in detail](#installation-in-detail) · [Settings](#settings) · [Crash reports in detail](#crash-reports-in-detail) · [Technical details](#technical-details) · [Changelog](#changelog) · [Building from source](#building-from-source)
+**On this page:** [Quick start](#quick-start) · [The four game bugs](#the-four-game-bugs-it-blocks) · [When the game crashes](#when-the-game-crashes) · [Crashes it can't prevent](#crashes-it-cant-prevent-and-what-may-help) · [Questions](#questions) · [Installation in detail](#installation-in-detail) · [Settings](#settings) · [Crash reports in detail](#crash-reports-in-detail) · [Technical details](#technical-details) · [Changelog](#changelog) · [Building from source](#building-from-source)
 
 ## Quick start
 
@@ -30,13 +30,14 @@ That's all. There is nothing to set up.
 
 **Don't want to install a loader?** Take the **standalone version** instead and extract it into the game folder. It is only for players who don't have an ASI loader. Don't use it if another mod already has a `dinput8.dll` there (the script extender or Script Compilation Window Restored, for example): only one can be in the folder. There is also an [installer](#optional-the-installeruninstaller).
 
-## The three game bugs it blocks
+## The four game bugs it blocks
 
 - **The crash right after loading.** The game sometimes looks up something with a number that can't be right, and crashes. W3CrashFix makes it skip that step. This bug is rare: seen eight times so far, by seven players. Since 3.7.0 the guard covers ten more places in the game with the same bug: two players still crashed at one of them after the guard had stepped in. [More](#the-guard-against-the-crash-right-after-loading)
 - **Too many textures** (experimental). The game has room for 8,192 textures in one of its lists, but doesn't check whether the list is full. We saw it overflow in a game with more than 270 mods. W3CrashFix leaves out what no longer fits. [More](#the-guards-for-textures-and-world-objects)
 - **Too many objects in the world** (experimental). The same mistake in another list, with room for 102,400 objects. We saw this one in a game without any mods. [More](#the-guards-for-textures-and-world-objects)
+- **An item the inventory can't find** (experimental). When you open the inventory, the game builds Geralt's figure with what he wears. Sometimes it looks up an item that isn't in its own list, and crashes. Three players sent this crash. W3CrashFix makes the game leave that one item out of the figure instead. [More](#the-item-lookup-guard)
 
-The two experimental guards work on game version 5.0.17 (patch 5.02) only. We tested them in the game with the limits set much lower. Our own game never reaches the real limits, so we haven't seen them step in there.
+We tested the two list guards in the game with the limits set much lower, and the item lookup guard with a test key that makes it leave out every item. Our own game never reaches the real limits or has an unknown item, so we haven't seen these three step in there. The item lookup guard works on game version 5.0.17 (patch 5.02) only.
 
 **Black trees or bushes?** That is what left-out textures looked like in our test. Open `W3CrashFix.activity.log` and look for `texture list is full`. If it's there, fewer mods that add textures may help. If it isn't, the black has another cause.
 
@@ -46,7 +47,7 @@ A report page opens in your browser. It tells you in plain words what W3CrashFix
 
 **A report from W3CrashFix doesn't mean W3CrashFix caused the crash.** It reports every crash of the game. In the reports sent so far, its own code was never part of the crash.
 
-**Please send your crash log.** All three guards exist because of crash reports and crash dumps. You don't need an account:
+**Please send your crash log.** All four guards exist because of crash reports and crash dumps. You don't need an account:
 
 1. Click **Send the crash log** on the report page. An upload page opens, and the crash log's folder path is copied.
 2. Click **Click Here to Add Files**, press Ctrl+V and then Enter, and pick the crash log (with a crash dump: pick both). Or drag the file straight onto the page.
@@ -58,7 +59,7 @@ We look at reports from game version 5.02 or newer, made by W3CrashFix 3.0.0 or 
 
 ### "Gpu Crash for unknown reasons"
 
-The graphics card dropped out. This usually comes from the graphics driver or the hardware, and it happens with and without mods: twenty-two players have reported it. W3CrashFix can't prevent it, so we no longer look into it. What may help:
+The graphics card dropped out. This usually comes from the graphics driver or the hardware, and it happens with and without mods: twenty-seven players have reported it. W3CrashFix can't prevent it, so we no longer look into it. What may help:
 
 - Update the graphics driver.
 - Remove any overclock or undervolt of the graphics card.
@@ -87,19 +88,27 @@ The processor reported an error that the game's code at that place can't cause. 
 
 There is also an experimental setting that lets the game carry on after this error. It is off by default and has a risk: read [The processor error and the retry](#the-processor-error-and-the-retry) first.
 
+### "The game crashed while it restored the saved state of a place"
+
+This happens when you arrive somewhere, for example after a fast travel. The game reads a value that was stored in a form its save reader can't handle, and goes on without checking. That is a bug in the game itself: two players sent it, both from games without mods. W3CrashFix can't guard against it, because passing over that value would leave the rest of the loading out of step. What may help:
+
+- Load your last save again.
+- If it happens every time at the same place, try an older save.
+- Send the crash log: it helps to see when and where this happens.
+
 ### Other crashes
 
 - **Crashes caused by other mods.** The report says when another mod is the likely cause, and names the file if it can. The author of that mod is the one to ask. To find out which one, switch off half of your mods and play. If the crash stays away, the cause is probably in the half you switched off. Repeat with that half.
-- **Stack overflow.** A part of the game ran out of its own working memory, usually because functions kept calling each other without end. It has nothing to do with how much memory your PC has. Since 3.6.0 this crash gets a full report too.
+- **Stack overflow.** A part of the game ran out of its own working memory, usually because functions kept calling each other without end. It has nothing to do with how much memory your PC has. Since 3.6.0 this crash gets a full report too. Since 3.8.0 the report also tells when one part of the game asked for more of that memory at once than it has in total. That amount was probably wrong, for example because it came from damaged data: try another save, or let Steam, GOG or Epic check the game's files.
 - **Too little memory.** Lower settings or fewer mods may help.
 - **Freezes.** When the game stops responding without crashing, W3CrashFix can't make a crash report.
 - **Other bugs in the game.** When a crash turns out to be a bug in the game, we try to guard against it as well. A guard is added only when it worked in our tests.
 
 ## Questions
 
-**How do I know it works?** Start the game, then open `bin\x64_dx12\W3CrashFix.activity.log`. Near the top it says that W3CrashFix is loaded and whether the three guards are on. See [Check that it works](#check-that-it-works).
+**How do I know it works?** Start the game, then open `bin\x64_dx12\W3CrashFix.activity.log`. Near the top it says that W3CrashFix is loaded and whether the four guards are on. See [Check that it works](#check-that-it-works).
 
-**Does it cost performance?** Not that we noticed. The guards add a few instructions to fourteen game functions. With `GpuCrashDetails=1` it may cost a little frame rate on some PCs, which is why that is off by default.
+**Does it cost performance?** Not that we noticed. The guards add a few instructions at fifteen places in the game's code. With `GpuCrashDetails=1` it may cost a little frame rate on some PCs, which is why that is off by default.
 
 **Does it work with other mods?** It should, because it changes no game files and no scripts, and the running game only for its guards. We can't promise it for every mod. See [Other mods](#other-mods).
 
@@ -154,17 +163,18 @@ The installer shows your game version, and says so when it is older than patch 5
 Start the game and accept the license if the window appears (see below). Then open the mod's activity log, `<game folder>\bin\x64_dx12\W3CrashFix.activity.log`. It should contain:
 
 ```
-==== W3CrashFix 3.7.0-5.0.17 (...) loaded, pid ... ====
+==== W3CrashFix 3.8.0-5.0.17 (...) loaded, pid ... ====
 game: exe timestamp ... (patch 5.02 or newer)
 game bug guard: on - ...
 game bug guard: also on for 10 more functions ...
 texture list guard: on (experimental) - ...
 object list guard: on (experimental) - ...
+item lookup guard: on (experimental) - ...
 hooks installed: yes (...)
 picture output: swap chain created (...)
 ```
 
-Every 30 seconds the mod adds a status line to the log, including live descriptor-heap counts. The previous session's log is kept as `W3CrashFix.activity.previous.log`.
+Every 30 seconds the mod adds a status line to the log, including live descriptor-heap counts. When the game ends without a crash, the last line is `game closed: the game process ended` (since 3.8.0). The previous session's log is kept as `W3CrashFix.activity.previous.log`.
 
 ### The license window
 
@@ -192,9 +202,9 @@ Use **Uninstall** in the installer, or delete `dinput8.dll` (standalone) or `W3C
 
 - The Witcher 3: Wild Hunt Remastered, **game version 5.02 or newer** (`witcher3.exe` in `bin\x64_dx12`). It runs on older versions too, but without the fix they need: see [Questions](#questions).
 - **DX12 mode only.** The DX11 executable (`bin\x64`) is not covered.
-- **Any store version.** The crash reporter works on every store version. The game bug guard is switched on where it finds the game's two functions and no other mod has changed them (see [its details](#the-guard-against-the-crash-right-after-loading)); the log says whether it is. The game bug guard's ten extra places and the two list guards need the code of game version 5.0.17. All guards were made and tested on the Steam version.
+- **Any store version.** The crash reporter works on every store version. The game bug guard is switched on where it finds the game's two functions and no other mod has changed them (see [its details](#the-guard-against-the-crash-right-after-loading)); the log says whether it is. Since 3.8.0 the game bug guard's ten extra places and the two list guards are also searched for in the same way. The item lookup guard needs the code of game version 5.0.17. All guards were made and tested on the Steam version.
 
-**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.7.0-5.0.17` is mod version 3.7.0, tested with game version 5.0.17 (5.02 Steam).
+**Version numbers** have the form `<mod version>-<game version>`. The game part is the game version the release was tested with: `3.8.0-5.0.17` is mod version 3.8.0, tested with game version 5.0.17 (5.02 Steam).
 
 ### Tested with
 
@@ -210,9 +220,9 @@ Other ways of installing DLSS 5 (for example DLSS Manager) are untested.
 
 ### Other mods
 
-W3CrashFix changes no game files and no scripts. It does change the running game in memory, only for its guards: the game's code in four places, and ten entries in one of its function tables. `GameBugGuard=0` switches all of that off. So it should work alongside other mods (a mod that changes the same game functions is the exception: see the game bug guard). That can't be promised for every mod: only what is listed under "Tested with" has actually been played with.
+W3CrashFix changes no game files and no scripts. It does change the running game in memory, only for its guards: the game's code in five places, and ten entries in one of its function tables. `GameBugGuard=0` switches all of that off. So it should work alongside other mods (a mod that changes the same game functions is the exception: see the game bug guard). That can't be promised for every mod: only what is listed under "Tested with" has actually been played with.
 
-**A crash report names your mods.** In-game mods are the ones the game itself loads: the folders in the game's `Mods` folder, and add-ons in its `DLC` folder. A folder there without a `content` folder inside (for example an unpacked `bin` or `W3CrashFix-docs` folder) is not a mod to the game, so it isn't counted; the log names it once. The mod notes their folder names at the start of its log, and a crash report lists them. Nothing is switched off because of a mod. The log and the crash report also list the other DLL and ASI files loaded from the game folder that are not the game's own (an ASI loader, ReShade, RenoDX, DLSS add-ons, a script extender, other ASI plugins), with their versions.
+**A crash report names your mods.** In-game mods are the ones the game itself loads: the folders in the game's `Mods` folder, and add-ons in its `DLC` folder. A folder there without a `content` folder inside (for example an unpacked `bin` or `W3CrashFix-docs` folder) is not a mod to the game, so it isn't counted; the log names it once. The mod notes their folder names at the start of its log, and a crash report lists them. Nothing is switched off because of a mod. The log and the crash report also list the other DLL and ASI files loaded from the game folder that are not the game's own (an ASI loader, ReShade, RenoDX, DLSS add-ons, a script extender, other ASI plugins), with their versions. Some mod managers load mods from a folder of their own, outside the game folder. Since 3.8.0 the report counts files loaded from such a "mods" folder, shows their number (not their names) and says that the list of in-game mods may not be complete.
 
 **When another mod is the likely cause, the report says so.** If a file that is not part of the game or Windows is in the call stack of the crash, the verdict names it and says the crash is most likely caused by that mod or add-on. For a known crash it is named without blaming it. If the game runs mods but none of them is in the call stack, the verdict says another mod is a likely cause and gives the numbers; it can't say which one, but since 3.7.0 it says how to find out. In both cases the author of that mod is the one to ask. When the crash happened inside the graphics driver's own file, the verdict says that too (since 3.5.0) and suggests another driver version; that alone doesn't prove the driver is the cause. For an add-on version that shows up in several players' reports (so far the script extender tw3se.dll 1.4.4.0), the verdict also names that version and suggests checking for a newer one. We don't investigate crashes of modded games.
 
@@ -239,7 +249,7 @@ CpuErrorRetry=0
 - `DefaultsSet`: written by the mod to remember which default settings your file has already been given. Leave it as it is.
 - `CrashDump`: set it to `1` to also save a crash dump, `W3CrashFix.crash.dmp`, next to the crash log. A dump shows what the game was working on when it crashed, much more than the log can. It can contain bits of the game's memory, such as file paths with your Windows user name, so it is off by default and you choose whether to send it. Expect a few MB up to a few tens of MB. After an unknown crash the mod offers to switch this on at the next game start, and since 3.7.0 it then works from that session on; you can turn it off again here at any time.
 - `UnknownCrashPending`: written by the mod after an unknown crash, so that it can offer a crash dump at the next game start. Leave it as it is.
-- `GameBugGuard`: `1` (the default) switches on the [game bug guard](#the-guard-against-the-crash-right-after-loading) and the [two list guards](#the-guards-for-textures-and-world-objects). Set it to `0` and the game's code is not touched at all. A change takes effect at the next game start.
+- `GameBugGuard`: `1` (the default) switches on the [game bug guard](#the-guard-against-the-crash-right-after-loading), the [two list guards](#the-guards-for-textures-and-world-objects) and the [item lookup guard](#the-item-lookup-guard). Set it to `0` and the game's code is not touched at all. A change takes effect at the next game start.
 - `CpuErrorRetry`: experimental, `0` (off) by default. `1` makes the mod retry the ["processor error"](#the-processor-error-and-the-retry) instead of letting the game crash, at most 3 times per session, and shows a short message on screen each time. It has a risk, explained there and in the note above the setting: read it first. A change takes effect at the next game start.
 
 ## Crash reports in detail
@@ -258,13 +268,13 @@ The mod notices a crash and helps you report it:
 
 **The report page is a file on your own PC, not a website, and the mod itself never connects to the internet.** Only your browser does, and only when you click the button. Nothing leaves your PC unless you upload the file yourself. The reason the report is shown in your browser is explained at the bottom of that page.
 
-**What a report contains.** The crash log holds the summary and the mod's activity log of the crashed session: technical data. It can include the folder the game is installed in, the folder names of your in-game mods and the file names of other DLL and ASI mods in the game folder (see [Other mods](#other-mods)). Only the author can see uploaded files. A report sent this way can't be answered; for questions, use the Posts tab on Nexus Mods or the issues here on GitHub.
+**What a report contains.** The crash log holds the summary and the mod's activity log of the crashed session (since 3.8.0 also when two copies of the game ran at the same time): technical data. It can include the folder the game is installed in, the folder names of your in-game mods and the file names of other DLL and ASI mods in the game folder (see [Other mods](#other-mods)). Only the author can see uploaded files. A report sent this way can't be answered; for questions, use the Posts tab on Nexus Mods or the issues here on GitHub.
 
 **The report id** is a random number made on your PC the first time the mod works. Its only use is that several reports from the same machine/installation can be recognised as such. It is not derived from your hardware, Windows or your name, and it says nothing about you. It is kept as `ReportId` in `W3CrashFix.ini`; remove that line to get a new one. Crash reports stay anonymous. If you'd like to be named, for example when we thank you for a report, add `nxs` and your Nexus Mods name, or `git` and your GitHub name, to the id: `nxs_MyName_0123456789ABCDEF` (any order works). Letters, digits, `_` and `-` are allowed, 60 characters at most, and the 16 characters of the id must stay together. Without `nxs` or `git`, no name is used.
 
 **Which reports we look at.** Reports from game version 5.02 or newer, made by W3CrashFix 3.0.0 or newer. Logs and crash dumps from older versions of the game or of W3CrashFix are no longer accepted: they are deleted without being analysed. A report from a game without other mods, or with only a few, tells the most: a crash that also happens on a clean game points at the game itself, and that is what we look for. A crash that only happens with mods points at one of them, and the report says so. Sending a report is not a promise that anything comes of it.
 
-**No crash? Your log is welcome too.** A session without a crash shows how the game behaves when all goes well, and can be compared with sessions that crashed. To send it, open `W3CrashFix-send-log.html` in the game's `bin\x64_dx12` folder (the mod writes it at every game start). It has the same **Send** button as the report page, for `W3CrashFix.activity.log`. That log is the file to send, not the page itself. Send it after you close the game and before you start it again; at the next start the log becomes `W3CrashFix.activity.previous.log`, which you can send instead.
+**No crash? Your log is welcome too.** A session without a crash shows how the game behaves when all goes well, and can be compared with sessions that crashed. To send it, open `W3CrashFix-send-log.html` in the game's `bin\x64_dx12` folder (the mod writes it at every game start). It has the same **Send** button as the report page, for `W3CrashFix.activity.log`. That log is the file to send, not the page itself. Its last line, `game closed: the game process ended`, shows that the game ended without a crash. Send it after you close the game and before you start it again; at the next start the log becomes `W3CrashFix.activity.previous.log`, which you can send instead.
 
 The game's own crash reporter may also appear after a crash. That one reports to the game's developers; the W3CrashFix page is only about this mod. You can use both.
 
@@ -274,7 +284,7 @@ If you don't want anything to open after a crash, set `OpenReportPage=0` in `W3C
 
 ### How the crash reporter works
 
-The mod is loaded into the game as `dinput8.dll` or as an ASI plugin. It registers a crash handler and, since 3.7.0, puts itself first in line again every 30 seconds, because the game adds a handler of its own. It also hooks the D3D12 calls that create and release descriptor heaps, so that its log can show heap counts and which file created a heap. Since 3.6.0 it also watches the Windows function that creates the game's picture output (the swap chain), to log whether that worked; the call itself goes through unchanged. When the game crashes, the handler writes down the exception, the registers and the call stack, asks D3D12 whether the graphics device is still there (and why not, if it is gone), and saves the report. To name the places in a call stack it reads the game's own unwind data, as a debugger does. After a stack overflow the crashed thread has almost no room left to work in, so a second thread, made at game start, writes the report; the crashed thread waits for it, 40 seconds at most. Apart from the guards (below), it changes no game code.
+The mod is loaded into the game as `dinput8.dll` or as an ASI plugin. It registers a crash handler and, because the game adds a handler of its own, puts itself first in line again: since 3.7.0 every 30 seconds, and since 3.8.0 every 2 seconds from the mod's start. Before that, a crash in the game's first half minute, in the main menu for example, could go without a report. It also hooks the D3D12 calls that create and release descriptor heaps, so that its log can show heap counts and which file created a heap. Since 3.6.0 it also watches the Windows function that creates the game's picture output (the swap chain), to log whether that worked; the call itself goes through unchanged. When the game crashes, the handler writes down the exception, the registers and the call stack, asks D3D12 whether the graphics device is still there (and why not, if it is gone), and saves the report. To name the places in a call stack it reads the game's own unwind data, as a debugger does. After a stack overflow the crashed thread has almost no room left to work in, so a second thread, made at game start, writes the report; the crashed thread waits for it, 40 seconds at most. Apart from the guards (below), it changes no game code.
 
 ### The guard against the crash right after loading
 
@@ -288,7 +298,7 @@ Since 3.2.0, W3CrashFix has a **game bug guard** for it: it makes those two func
 - **It was tested with test keys** that hand slot 0, and since 3.4.0 also a slot number far too large, to these two functions: with the guard on the game went on, with it off the game crashed at those addresses. **The bug is rare and hard to bring about**: it has been seen eight times so far, by seven players: twice on game version 5.0.16 (where the same functions sat at other addresses) and six times on 5.0.17, three of them with the guard on (see "Experimental" and "Ten more places" below), and loading many saves in a row on purpose did not trigger it. A log without such a line is the normal case. In normal play the log shows whether it acts: if you find a line with `game bug guard: skipped` or `got a bad slot` in yours, please send the log (see [No crash? Your log is welcome too](#crash-reports-in-detail)).
 - **Tested on game version 5.0.17 (patch 5.02); since 3.3.0 it also looks for the bug in other game versions.** At every start the mod first checks the game's code at the 5.0.17 addresses. If it is not there, for example after a game update moves the code, the mod searches the game's code for the same two functions. It switches the guard on only if it finds each function exactly once and the code around them is what the guard expects; the log then says that this game version was not tested. Otherwise the guard stays off, and the log says so. If CD PROJEKT RED fixes the bug, the search will most likely not find the functions any more, and the guard simply stays off.
 - **Experimental: slot numbers far too large.** A player's crash showed the same crash with the guard on: this time the game had handed the function a slot number of almost two billion instead of 0. Most likely it is the same bug, a slot that was never set, read right after loading. So the guard now also skips any slot number above the end of the game's table (234,861 on game version 5.0.17), which no real slot reaches. Each such skip is logged like the others, with the slot number, so logs will show whether it helps. On game versions found by the search this part stays off, because the table may be laid out differently there.
-- **Ten more places since 3.7.0.** Two players' logs showed the guard skipping bad slots, followed by a crash at `witcher3.exe+0x1EFB3FD`. That is a third function with the same bug: the game hands the same slot to one function after the other. We then read through all functions of that part of the game and found ten that check only for -1. The guard now covers all ten. There it turns the bad slot into -1, and the game's own code does the rest. The log line for these says `got a bad slot`. This part works on game version 5.0.17 only.
+- **Ten more places since 3.7.0.** Two players' logs showed the guard skipping bad slots, followed by a crash at `witcher3.exe+0x1EFB3FD`. That is a third function with the same bug: the game hands the same slot to one function after the other. We then read through all functions of that part of the game and found ten that check only for -1. The guard now covers all ten. There it turns the bad slot into -1, and the game's own code does the rest. The log line for these says `got a bad slot`. Since 3.8.0 the mod also looks for them on other game versions (see below).
 - **Another mod on the same functions.** Another mod can change the same two game functions. (W3PtSlotFix.asi, a fix for a violet glow on clothing under path tracing, does not change them, but it sits on the game's way into one of them.) If such a mod got there first, W3CrashFix's guard stays off, so that the two don't break each other, and the log says where the functions now jump to. If it changes them after W3CrashFix, the mod notices within 2 seconds and the log and the crash report say so. Use only one of the two. Among the ten extra places, one that another mod changed first is left alone, and the log names it.
 - **You can switch it off** with `GameBugGuard=0` in `W3CrashFix.ini` (see [Settings](#settings)). Then the game's code is not touched at all.
 - **The crash report recognises this crash**, with the guard on or off, and the report page says it is a bug in the game. Its advice follows what the guard was doing: switched off, kept off by another mod, or on.
@@ -297,7 +307,7 @@ Since 3.2.0, W3CrashFix has a **game bug guard** for it: it makes those two func
 
 At the game's start, before it loads anything, the mod first compares the code of both functions, and of the read that crashes, with the code of 5.0.17. If that code is not at the 5.0.17 addresses, it searches the game's executable code for it (since 3.3.0). The search skips the bytes a rebuild of the game changes: jump distances, the address of the function A calls, and the numbers that describe the table (its start, its entry size). It accepts a result only if each function is found exactly once, A's call leads to the function with the read that crashes, and each function's "no slot" jump leads to a plain return, which is what the guard's own instructions rely on. The search was tried on the 5.0.17 game file, where it finds exactly the two tested functions, and on the game build that comes with REDkit, where it finds nothing and the guard would stay off. At every start the log also shows a self-test of the search, on a made-up piece of code with the functions at other places. Only if all of this matches does it replace the first instruction of each function with a jump to a few instructions of its own, in memory near the game. Before patching, it also checks that neither function already starts with another mod's jump; if one does, the guard stays off and the log says where the jump goes. Those instructions do the game's own -1 check, then one unsigned compare: slot 0, and since 3.4.0 any slot above 234,861 (the end of the table on 5.0.17), gets the same plain return as "no slot", and is counted, with the slot and the address of the caller. On game versions found by the search the limit is off and only slot 0 is skipped. Any other slot goes back into the game's function as before. Every 2 seconds the mod looks at the counts, writes a log line for each new skip, and checks that its own jumps are still in place: if another mod changed one, the log says so once.
 
-The ten extra functions (the log calls them C to L) belong to the same game object. The game reaches them through that object's method table, at `witcher3.exe+0x389EFA8` on 5.0.17, so the guard sits there: each of the ten entries points to a few instructions of the mod's own. Those set a bad slot (0, or above 234,861) to -1 and go on into the game's function, which returns at once with its own "no slot" answer. A good slot goes through unchanged. This is only done when the table is where 5.0.17 has it, and only for entries that still point at the game's own functions. There is no search for them in other game versions.
+The ten extra functions (the log calls them C to L) belong to the same game object. The game reaches them through that object's method table, at `witcher3.exe+0x389EFA8` on 5.0.17, so the guard sits there: each of the ten entries points to a few instructions of the mod's own. Those set a bad slot (0, or above 234,861) to -1 and go on into the game's function, which returns at once with its own "no slot" answer. A good slot goes through unchanged. This is only done for entries that still point at the game's own functions. On 5.0.17 the table is at its known place. On another game version the mod searches for the table and the ten functions (since 3.8.0); it guards a function only if it finds the table exactly once and that function's code is what the guard expects. The others stay off, and the log lists which were proven, which were found but not proven, and which were not found.
 
 ### The guards for textures and world objects
 
@@ -312,25 +322,40 @@ Since 3.5.0, W3CrashFix stops both lists when they are full: what no longer fits
 - **Left-out world objects** can be added by the game at a later update, when there is room again. In our test we saw nothing missing, but with a full list that is possible.
 - **How it was tested:** in the game, with a test build that calls the lists full much earlier (at 4,500 textures and at 12,000 objects). The game ran for about 9 and about 14 minutes with a full list, fast travel included, and didn't crash. Our own game doesn't reach the real limits, so the guards have not been seen at work there. That is why they are called experimental.
 - **You can see when they act.** At every start the activity log says whether both guards are on, and it shows roughly how large the lists get. When a list is full, the log says so, at most once a minute. If you find `texture list is full` or `world objects is full` in your log, please send it.
-- **Game version 5.0.17 (patch 5.02) only.** On any other game code both guards stay off, and the log says so.
+- **Tested on game version 5.0.17 (patch 5.02); since 3.8.0 they also look for their code in other game versions.** If the code is not at the 5.0.17 place, the mod searches for it, and switches a guard on only if it finds the code exactly once and the list's size is the one the guard expects. Otherwise that guard stays off, and the log says why.
 - **The same setting switches them off:** `GameBugGuard=0` in `W3CrashFix.ini` switches off all guards, and the game's code is not touched at all.
 
-**How they work.** Both put one jump in the game's code, to a few instructions of their own in memory near the game, and only if the code around that place is byte for byte that of 5.0.17. There is no code search for them.
+**How they work.** Both put one jump in the game's code, to a few instructions of their own in memory near the game, and only if the code around that place is that of 5.0.17, or the code found by the search. The places below are those of 5.0.17.
 
 - **Texture list:** the function at `witcher3.exe+0x1C9AD90` adds a texture. It takes a free place if there is one, else it adds a place at the end (`+0x1C9AE00`), without looking at the limit of 8,192. With the list full, the guard goes to the function's own exit, which releases the list's lock, and lets it return 0. That is the game's own answer for "not added", and the three places that call the function accept it.
 - **World objects:** the function at `+0x2686830` brings the list up to date. It first adds the newly wanted objects and then removes the old ones; its check against 102,400 comes after the adding, and only does something when a debugger is attached. With the list full, the guard goes on to the next object (`+0x2686AD0` to `+0x2686B12`), before the object is made or marked as added, so a later update can still add it. The game does this many times a second and tries the same objects again each time, so the number of skips in the log is not a number of objects.
 
+### The item lookup guard
+
+Three players sent the same crash at `witcher3.exe+0x1FA9A95`, on games with mods, with NVIDIA and AMD graphics cards. When the game builds Geralt's figure for the inventory screen, it looks up each item he wears in a list. If an item is not in that list, the game passes "nothing" on to the next function, which uses it without checking, and the game crashes. That is a bug in the game's own code. What puts the unknown item there is not known: a mod that adds or changes items is possible, but the game should not crash on it.
+
+Since 3.8.0, W3CrashFix has an **item lookup guard** for it (experimental): when the item is not found, the game passes over that one item and goes on with the next.
+
+- **What you may see:** one item missing on Geralt's figure in the inventory, instead of a crash.
+- **How it was tested:** in the game, with a test key that makes the guard pass over every item. With the inventory open, Geralt's figure was shown without his gear, and the game went on. Our own game has never had an unknown item, so the guard has not been seen at work in normal play.
+- **You can see when it acts.** At every start the activity log says whether the guard is on. Each time it passes over an item, the log gets a line with the item number that wasn't found, and the crash report says how often it did. If you find such a line in your log, please send it.
+- **Game version 5.0.17 (patch 5.02) only.** It is switched on only if the game's code there is that of 5.0.17 and no other mod has changed it; otherwise it stays off, and the log says why.
+- **The same setting switches it off:** `GameBugGuard=0` in `W3CrashFix.ini`.
+- **The crash report recognises this crash** and says it is a bug in the game. Its advice follows what the guard was doing: off, on, or not working.
+
+**How it works.** A loop in the game goes through the items and calls `witcher3.exe+0x1FA9A60` for each, at `+0x20672EF`. When the item is not in the list, it passes 0 instead of the item, and `+0x1FA9A60` reads from it at once, at `+0x1FA9A95`. The guard changes that one call so that it goes to a few instructions of its own in memory near the game: with an item, on to the game's function as before; without one, it counts the skip, notes the item number and goes on at `+0x20675E8`, where the game ends that round of its loop.
+
 ### The processor error and the retry
 
-Some crashes are reported by the processor in a way the game's code at that place cannot cause: Windows says the processor tried to run code at another address than the one it was at. Players' logs and a crash dump showed this on several PCs, on games with and without mods, always in the same part of the game: one that does heavy calculations on every frame. That points to the processor (an overclock, an undervolt, memory settings or heat) or to a program outside the game, not to a mod. Since 3.4.0 the crash report recognises this crash and says so.
+Some crashes are reported by the processor in a way the game's code at that place cannot cause: Windows says the processor tried to run code at another address than the one it was at. Since 3.8.0 the report also recognises the form where Windows says the processor read or wrote an address, while the instruction at that place doesn't touch memory at all. Players' logs and a crash dump showed this on several PCs, on games with and without mods, always in the same part of the game: one that does heavy calculations on every frame. That points to the processor (an overclock, an undervolt, memory settings or heat) or to a program outside the game, not to a mod. Since 3.4.0 the crash report recognises this crash and says so.
 
 An overclock or EXPO is not wrong in itself: our own test PC runs its processor with Precision Boost Overdrive and a raised boost clock, and its memory with EXPO (see [Tested with](#tested-with)), and has never had this crash. But one processor can be stable at a setting where another of the same model is not, and a setting can work for months and then fail in one heavy game. That is why trying once without it is the test.
 
-**Experimental, off by default: retrying instead of crashing.** W3CrashFix cannot prevent this error, but it can answer it differently. With `CpuErrorRetry=1` in `W3CrashFix.ini`, the mod tells Windows to carry on at the same place when this exact error happens, instead of letting the game crash. It does that at most 3 times per game session and writes a line in `W3CrashFix.activity.log` each time; a fourth error in the same session crashes as before, and the crash report says how often it was retried.
+**Experimental, off by default: retrying instead of crashing.** W3CrashFix cannot prevent this error, but it can answer it differently. With `CpuErrorRetry=1` in `W3CrashFix.ini`, the mod tells Windows to carry on at the same place when this exact error happens, instead of letting the game crash. It does that at most 3 times per game session and writes a line in `W3CrashFix.activity.log` each time; a fourth error in the same session crashes as before, and the crash report says how often it was retried. The retry is only for the first form, where the processor ran code at another address; whether it is safe for the read or write form is not known, so that one is reported, not retried.
 
 Each time, a message shows near the top of the screen for about 12 seconds: a processor error was caught, how many times this session, and the advice to save in a new slot and restart the game when you can. It doesn't take the mouse or keyboard away from the game. It can help in a tight spot: you may be able to finish a boss fight, save in a new slot and then restart the game.
 
-**In 3.5.0 and 3.6.0 the retry did not work.** In our tests the game added a crash handler of its own about 30 seconds after the start. It got to the error before W3CrashFix, and the game froze. Since 3.7.0, W3CrashFix puts itself first in line again every 30 seconds.
+**In 3.5.0 and 3.6.0 the retry did not work.** In our tests the game added a crash handler of its own about 30 seconds after the start. It got to the error before W3CrashFix, and the game froze. Since 3.7.0, W3CrashFix puts itself first in line again, every 2 seconds since 3.8.0.
 
 Read this before you switch it on:
 - The retry repairs nothing. The cause stays: the processor, its settings (an overclock, an undervolt, memory speed, heat) or a program outside the game.
@@ -360,6 +385,30 @@ The bug was in the case where the GPU keeps up with the CPU. A page's last fence
 
 The name after a line says whose idea it was: Havoc's, Claude's, Qwen's, or something a player's log showed.
 
+### 3.8.0-5.0.17
+
+- **Item lookup guard**, experimental: when you open the inventory, the game builds Geralt's figure with what he wears. If it looks up an item that isn't in its own list, it crashes. The guard makes the game leave that one item out of the figure instead. Game version 5.0.17 only. - Qwen, Claude, from players' logs
+- **Crash reports in the first half minute.** Fixed: a crash in the game's first half minute, in the main menu for example, could go without a report, because the game put its own crash handler in front of ours. W3CrashFix now checks every 2 seconds that it is still first in line. - Havoc
+- The game bug guard's ten extra places and the two list guards now also look for the game's code on a game version we haven't tested, and stay off when they can't prove it. - Havoc
+- Crash report: the inventory crash is recognised as a known crash. Its advice follows what the item lookup guard was doing. - Qwen, Claude, from players' logs
+- Crash report: a new known crash, when the game restores the saved state of a place, for example after a fast travel. It's a bug in the game that W3CrashFix can't guard against, and the report says so. - Claude, from players' logs
+- Crash report: the processor error is now also recognised when Windows says the processor read or wrote an address that the game's code at that place doesn't touch. Before, the report blamed another mod. - Claude, from a player's log
+- Fixed: when two copies of the game ran at the same time, a crash report could hold the other copy's activity log. It now always holds the log of the game that crashed. - Claude, from a player's log
+- New: when the game ends without a crash, the activity log ends with the line `game closed: the game process ended`. - Claude, from a player's log
+- Crash report: a stack overflow where one part of the game asked for more memory at once than it has in total is explained, with what may help. - Claude, from a player's log
+- Crash report: mods that a mod manager loads from a folder of its own are counted (not named), and the report says that the list of in-game mods may not be complete. Such a game is no longer taken for one without mods. - Claude, from a player's log
+- Changed: a report id with "Havoc" in it is no longer refused. - Havoc
+- `W3CrashFix.ini`: the note above `GameBugGuard` now explains all four guards. A note written by an earlier version is replaced once, at the next game start; your value stays as it is. - Claude
+
+**How it was tested:** In the game: test keys that make both game bugs of the new known crashes happen for real, in the game's own code, and a test key that makes the item lookup guard leave out every item (Geralt's figure was shown without his gear, and the game went on). A test crash in the main menu now gives a report, and a normal close leaves its line in the log. The other report changes were tested outside the game only, by the build's own checks with a stand-in for the game. The search for the guards' code was tested the same way; on 5.0.17 the guards are where they were. In normal play our own game hasn't had an unknown item, so the item lookup guard hasn't been seen at work there.
+
+**Do I need to update?** It's recommended on game version 5.0.17 (patch 5.02): the item lookup guard stops a crash that three players sent, and a crash in the first half minute now gets a report too.
+
+**Thanks to everyone who uploaded logs and crash dumps.** The new guard, both new known crashes and most report changes exist because players sent their logs.
+
+<details>
+<summary><b>Older versions (3.7.0 to 1.0.0)</b></summary>
+
 ### 3.7.0-5.0.17
 
 - **The game bug guard covers ten more places.** Fixed: a crash right after loading that the guard did not cover yet. The same game bug sits in ten more functions, and the guard now covers them all, on game version 5.0.17. - Claude, Havoc, from players' logs
@@ -380,9 +429,6 @@ The name after a line says whose idea it was: Havoc's, Claude's, Qwen's, or some
 **Do I need to update?** It's recommended on game version 5.0.17 (patch 5.02): the game bug guard now also covers a crash that two players still had with 3.6.0. If you use `CpuErrorRetry=1`, please update: the retry did not work before.
 
 **Thanks to everyone who uploaded logs and crash dumps.** The wider guard exists because players sent their logs.
-
-<details>
-<summary><b>Older versions (3.6.0 to 1.0.0)</b></summary>
 
 ### 3.6.0-5.0.17
 
@@ -658,7 +704,7 @@ You need [Zig](https://ziglang.org/download/). Only its C compiler is used; no V
 
 > I'm Havoc, just a guy trying out vibe coding for the first time: I describe what I want, and an AI writes the code. W3CrashFix is a side project that I made with Claude, and it works far better than I ever expected.
 
-The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. 3.2.0 and 3.3.0 were made with Claude Opus 5.5, 3.4.0 with Claude Opus 5.5 and Claude Fable 5.2, 3.5.0 with Claude Fable 5.2 and Claude Opus 5.5, and 3.6.0 and 3.7.0 with Claude Opus 5.5; the two new explanations in W3CrashFix.ini in 3.3.0 were drafted by Qwen and reviewed by Claude. Everything was tested over many hours of play before publishing.
+The crash analysis and the code were made with Claude (by Anthropic): the original fix with the Claude Opus 5.5 model, the updates up to 1.6.0 with the newer Claude Fable 5.2 model, 1.6.1 to 2.1.0 with Claude Opus 5.5, 2.2.0 with Claude Fable 5.2, 2.3.0 with Claude Opus 5.5 and Claude Fable 5.2, and 3.0.0 and 3.0.1 with Claude Fable 5.2 and Claude Opus 5.5. 3.1.0 was made with Claude Opus 5.5 and Claude Fable 5.2; parts of it were drafted by Qwen, an open AI model running on my own PC, and reviewed and corrected by Claude. 3.2.0 and 3.3.0 were made with Claude Opus 5.5, 3.4.0 with Claude Opus 5.5 and Claude Fable 5.2, 3.5.0 with Claude Fable 5.2 and Claude Opus 5.5, 3.6.0 and 3.7.0 with Claude Opus 5.5, and 3.8.0 with Claude Opus 5.5, with parts written by Qwen and reviewed by Claude; the two new explanations in W3CrashFix.ini in 3.3.0 were drafted by Qwen and reviewed by Claude. Everything was tested over many hours of play before publishing.
 
 **Who did what.** The bug was only found because I let Claude analyse my crash dumps, and the technical explanations in this README were drafted by Claude. Since version 1.0.0, most changes were my ideas and every decision was mine; Claude worked out the details and wrote the code. For example, I wanted the mod to open the crash log after a crash and let players send it to me; showing that in a single browser page was Claude's idea, so a crashing game opens one window instead of several.
 
@@ -675,6 +721,7 @@ The crash analysis and the code were made with Claude (by Anthropic): the origin
 - **3.5.0:** Claude found the two overfilled lists in players' crash dumps, and wrote the guards, the processor error retry, the graphics driver advice, the clearer send page, the tests and the texts. Havoc asked for the processor error retry, with its risk explained and off by default, and for the advice about W3PtSlotFix.asi, gave the go for both list guards, and tested them in the game.
 - **3.6.0:** Claude found both gaps in players' logs, and wrote the code, the tests and the texts. Havoc gave the go for both changes and tested them in the game.
 - **3.7.0:** Claude found the ten extra places from two players' logs and the reason the retry failed, and wrote the wider guard, both fixes, the on-screen message, the new report texts, the tests and the texts. Qwen wrote the change that removes the folder window, drafted the Quick facts and reviewed the wider guard. Havoc asked to look for more places with the same bug, for the on-screen message and for the removal of the folder window, and tested the guard and the retry in the game until they worked.
+- **3.8.0:** Qwen wrote the code for the three report fixes from players' logs (the processor error's read and write form, the right log with two games running, the close line), the search for the guards' code on other game versions, and the crash reports in the first half minute, and studied the inventory crash in the game's code. Claude reviewed and corrected all of it, and wrote the item lookup guard, the two new known crashes, the other report changes, the test keys and the texts. Havoc found the missing report in the main menu, asked for the guards to work on untested game versions, gave the go for each change, and tested them in the game.
 
 ## Support
 

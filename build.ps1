@@ -138,6 +138,7 @@ if ($log.Contains('license: asking')) { throw 'test_diag: the license dialog was
 # 3.3.0: the code search must pass its self-test (the functions put at other places in made-up code), then
 # search the stand-in game and not find the functions.
 if ($log -notmatch 'game bug guard: search self-test passed') { throw 'test_diag: the game bug guard search self-test did not pass' }
+if ($log -notmatch 'game bug guard: C to L search self-test passed') { throw 'test_diag: the C to L search self-test did not pass' }
 if ($log -notmatch "game bug guard: not installed - the game's two functions were not found by the code search \(function A 0 times, B 0 times") { throw 'test_diag: the game bug guard did not search the stand-in game, or found something in it' }
 if ($log -match 'game bug guard: on') { throw 'test_diag: the game bug guard patched a game whose code is not that of 5.0.17' }
 # 3.4.0, the experimental slot limit: test builds run the real stubs on slots -1, 0, 1, 234861, 234862 and
@@ -147,11 +148,24 @@ if ($CrashTest -and $log -notmatch 'game bug guard: stub test passed') { throw "
 # must reach the game's function as -1 (its own "no slot"), counted (see tg_stubtest in w3crashfix.c).
 if ($CrashTest -and $log -notmatch 'game bug guard: table stub test passed') { throw "test_diag: the guard's stub test for functions C to L did not pass: $([regex]::Match($log, 'game bug guard: table stub test[^\r\n]*').Value)" }
 # 3.5.0, the texture list guard: not on the stand-in game (other code); test builds run its stub with room and when full.
-if ($log -notmatch 'texture list guard: not installed - the game''s code at witcher3\.exe\+0x1C9ADDC is not that of 5\.0\.17') { throw 'test_diag: the texture list guard did not refuse the stand-in game' }
+# task-32 stage 2: the texture list code search must pass its self-test (seven made-up cases) before it is ever used -
+# the stand-in game has none of the game's code, so the search runs and must say it passed, and the guard stays off.
+if ($log -notmatch 'texture list guard: search self-test passed') { throw 'test_diag: the texture list guard search self-test did not pass' }
+# review-7 point 4: the step-3 context line must not say "not installed" (that reads as a final answer and the
+# real answer still comes), and the stand-in game has none of the code, so the real answer is "not found".
+if ($log -match 'texture list guard: not installed - the game''s code') { throw 'test_diag: the texture list context line still says "not installed"' }
+if ($log -notmatch 'texture list guard: not found \(off\) - the texture list code was not found') { throw 'test_diag: the texture list guard did not say it searched the stand-in game and found nothing' }
 if ($log -match 'texture list guard: on') { throw 'test_diag: the texture list guard patched a game whose code is not that of 5.0.17' }
 if ($CrashTest -and $log -notmatch 'texture list guard: stub test passed') { throw "test_diag: the texture list guard's stub test did not pass: $([regex]::Match($log, 'texture list guard: stub test[^\r\n]*').Value)" }
 # 3.5.0, the object list guard: the same checks.
-if ($log -notmatch 'object list guard: not installed - the game''s code at witcher3\.exe\+0x2686AA0 is not that of 5\.0\.17') { throw 'test_diag: the object list guard did not refuse the stand-in game' }
+# task-32 stage 2: the object list code search must pass its self-test (nine made-up cases) before it is ever used -
+# the stand-in game has none of the game's code, so the search runs and must say it passed, and the guard stays off
+# (the same as the texture list check above).
+if ($log -notmatch 'object list guard: search self-test passed') { throw 'test_diag: the object list guard search self-test did not pass' }
+# review-7 point 4: the same as the texture list above - the context line must not say "not installed", and the
+# real answer for the stand-in game (no code) is "not found".
+if ($log -match 'object list guard: not installed - the game''s code') { throw 'test_diag: the object list context line still says "not installed"' }
+if ($log -notmatch 'object list guard: not found \(off\) - the object list code was not found') { throw 'test_diag: the object list guard did not say it searched the stand-in game and found nothing' }
 if ($log -match 'object list guard: on') { throw 'test_diag: the object list guard patched a game whose code is not that of 5.0.17' }
 if ($CrashTest -and $log -notmatch 'object list guard: stub test passed') { throw "test_diag: the object list guard's stub test did not pass: $([regex]::Match($log, 'object list guard: stub test[^\r\n]*').Value)" }
 if ((IniVal "$t\W3CrashFix.ini" 'GameBugGuard') -ne '1') { throw 'test_diag: GameBugGuard=1 was not written to W3CrashFix.ini' }
@@ -165,14 +179,15 @@ $iniFirst = Get-Content "$t\W3CrashFix.ini" -Raw
 foreach ($k in 'GpuCrashDetails', 'CrashDump', 'CpuErrorRetry', 'OpenReportPage', 'GameBugGuard', 'DefaultsSet', 'ReportId', 'LicenseAccepted', 'UnknownCrashPending') {
     if ($iniFirst -match "(?m)^$k=" -and $iniFirst -notmatch "; ${k}: ") { throw "test_diag: after the first game start, $k= has no explanation in W3CrashFix.ini" }
 }
-# 3.5.0: the GameBugGuard note of 3.2.0 to 3.4.0 names one bug; it is replaced once by the current one, the value stays.
-$oldGuard = "; GameBugGuard: 1 = W3CrashFix stops a known game bug that can crash`r`n; the game right after loading (default). Each time it does, a line`r`n; goes into W3CrashFix.activity.log. 0 = off: the game is not touched.`r`n; Takes effect at the next game start.`r`n"
+# 3.5.0: an old GameBugGuard note is replaced once by the current one, the value stays. Since 3.8.0 the old note is the
+# one of 3.7.0, which called the list guards "tested game version only"; 3.8.0 begins with "blocks" instead of "stops".
+$oldGuard = "; GameBugGuard: 1 = W3CrashFix stops four known game bugs that can crash the game (default).`r`n; The other two (experimental, tested game version only): the game can overfill its list of`r`n; textures (seen with very many mods) and its list of objects in the world (seen without mods).`r`n; Takes effect at the next game start.`r`n"
 $iniOld = [regex]::Replace($iniFirst, '(?s); GameBugGuard: .*?(?=GameBugGuard=)', $oldGuard).Replace('GameBugGuard=1', 'GameBugGuard=0')
 if (-not $iniOld.Contains($oldGuard + 'GameBugGuard=0')) { throw 'test_diag: could not make an old-style GameBugGuard note for the upgrade test' }
 Set-Content "$t\W3CrashFix.ini" $iniOld -Encoding ascii -NoNewline
 1..2 | ForEach-Object { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null }; $global:LASTEXITCODE = 0   # twice: replaced once only
 $iniNew = Get-Content "$t\W3CrashFix.ini" -Raw
-if (([regex]::Matches($iniNew, '; GameBugGuard: ')).Count -ne 1 -or $iniNew.Contains('stops a known game bug') -or -not $iniNew.Contains('stops three known game bugs') -or $iniNew -notmatch '(?m)^GameBugGuard=0\r?$') { throw 'test_diag: the old GameBugGuard note was not replaced once, or its value changed' }
+if (([regex]::Matches($iniNew, '; GameBugGuard: ')).Count -ne 1 -or $iniNew.Contains('stops four known game bugs') -or $iniNew.Contains('tested game version only): the game can overfill') -or -not $iniNew.Contains('blocks four known game bugs') -or $iniNew -notmatch '(?m)^GameBugGuard=0\r?$') { throw 'test_diag: the old GameBugGuard note was not replaced once, or its value changed' }
 if ($iniNew.Replace('GameBugGuard=0', 'GameBugGuard=1') -ne $iniFirst) { throw 'test_diag: replacing the GameBugGuard note changed something else in W3CrashFix.ini' }
 Set-Content "$t\W3CrashFix.ini" $iniFirst -Encoding ascii -NoNewline
 'Test passed: the GameBugGuard note of an earlier version is replaced once, its value stays'
@@ -252,6 +267,10 @@ if ($code -eq 0) {
     & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
     if ($LASTEXITCODE -eq 0) { throw 'test_diag: the crash test did not crash' }
     $global:LASTEXITCODE = 0                                  # the crash was the point of this test
+    # next release (task 31, part 3, a player's log, 12 Dec 2026): the close line is only for a close without a crash. This session
+    # crashed, so the activity log must not have the close line (g_crashed keeps it out). The "close" test below is the
+    # positive side: the time-stamped close line must be there, exactly once.
+    if ((Get-Content "$t\W3CrashFix.activity.log" -Raw).Contains('game closed: the game process ended')) { throw 'test_diag: close: a session that crashed has a close line in the activity log' }
     $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
     $rp = if (Test-Path "$t\W3CrashFix-report.html") { Get-Content "$t\W3CrashFix-report.html" -Raw } else { '' }
     foreach ($need in 'W3CrashFix crash report', 'Crash: exception 0xC0000005 (access violation, writing address 0x0) at witcher3.exe+0x', 'Registers: rax=', 'r15=', 'In-game mods: none', 'Verdict: ', 'Game: ', '!!!! CRASH: exception 0xC0000005', 'not opened because OpenReportPage=0 in W3CrashFix.ini', 'mods: no in-game mods found', 'W3CrashFix.noreport was taken over into W3CrashFix.ini') {
@@ -472,6 +491,68 @@ if ($code -eq 0) {
     if ($cl.Contains('Experimental, off by default: with CpuErrorRetry=1')) { throw 'test_diag: retry: the report suggests switching on a retry that was already on' }
     if (-not (Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('The experimental retry was on')) { throw 'test_diag: retry: the report page lacks the retry count' }
     (Get-Content "$t\W3CrashFix.ini") -replace '^CpuErrorRetry=1$', 'CpuErrorRetry=0' | Set-Content "$t\W3CrashFix.ini" -Encoding ascii
+    # next release, known crash 2, the SECOND form (task 31, a player's log, 12 Dec 2026: "writing address 0x1" at an instruction that cannot
+    # touch memory). Two cases, one that MUST be named and one that MUST NOT, as the task asks. Both run with the 153 mods
+    # still in place, so the negative case is exactly "a modded game with an ordinary read/write fault".
+    # Positive: the crash address is XOR EAX,EAX (31 C0, no memory operand). Must be named known crash 2 with the
+    # read/write wording ("writing ... an address the instruction ... cannot touch"), must NOT blame the mods, and the
+    # retry tip must NOT be shown (the retry is for the executing form only, and is off by default anyway).
+    Remove-Item $clf, "$t\W3CrashFix-report.html"
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashcpu2 | Out-Null; Clear-DumpOffer $t
+    $global:LASTEXITCODE = 0
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: crashcpu2 (recognised): no crash log' }
+    if ($cl -notmatch 'Crash: exception 0xC0000005 \(access violation, writing address 0x1\) at witcher3\.exe\+0x') { throw 'test_diag: crashcpu2 (recognised): the crash is not a write fault to address 0x1 inside witcher3.exe' }
+    if (-not $cl.Contains('Known crash: The processor reported an error that the game''s code at the crash address cannot cause')) { throw 'test_diag: crashcpu2 (recognised): the report does not name known crash 2' }
+    if (-not $cl.Contains('tried to write to an address the instruction at the crash address cannot touch')) { throw 'test_diag: crashcpu2 (recognised): the known-crash text is not the read/write form' }
+    if ($cl.Contains('tried to run code at another address')) { throw 'test_diag: crashcpu2 (recognised): the executing-form text must not be shown for the read/write form' }
+    if (-not $cl.Contains('XMP or EXPO off')) { throw 'test_diag: crashcpu2 (recognised): the tips of known crash 2 are missing' }
+    if ($cl.Contains('is a likely cause')) { throw 'test_diag: crashcpu2 (recognised): the verdict blames other mods for the processor error' }
+    if ($cl.Contains('Experimental, off by default: with CpuErrorRetry=1') -or $cl.Contains('The experimental retry was on')) { throw 'test_diag: crashcpu2 (recognised): the retry tip must not be shown for the read/write form' }
+    $cpu2Page = Get-Content "$t\W3CrashFix-report.html" -Raw
+    if (-not $cpu2Page.Contains('tried to write to an address the instruction at the crash address cannot touch')) { throw 'test_diag: crashcpu2 (recognised): the report page lacks the read/write form' }
+    if ($cpu2Page.Contains('This crash is new to us')) { throw 'test_diag: crashcpu2 (recognised): the report page calls the processor error unknown' }
+    # Negative: the same "writing address 0x1", but at an instruction that DOES touch memory (89 01 = MOV [ECX], EAX).
+    # Opcode 89 (mov) IS on the list, so the list check passes; the refusal comes only from the ModRM check (byte 01 is
+    # below C0). The mod must NOT name it known crash 2: it is an ordinary read/write fault, and on this modded game the
+    # verdict says a mod/add-on is a likely cause - the report stays as it does today for such a crash.
+    Remove-Item $clf, "$t\W3CrashFix-report.html"
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashcpu2neg | Out-Null; Clear-DumpOffer $t
+    $global:LASTEXITCODE = 0
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: crashcpu2neg (instruction that touches memory): no crash log' }
+    if ($cl -notmatch 'Crash: exception 0xC0000005 \(access violation, writing address 0x1\) at witcher3\.exe\+0x') { throw 'test_diag: crashcpu2neg: the crash is not a write fault to address 0x1 inside witcher3.exe' }
+    if ($cl.Contains('Known crash:')) { throw 'test_diag: crashcpu2neg: an instruction that touches memory was named a known crash' }
+    if (-not $cl.Contains('another mod or add-on is a likely cause')) { throw 'test_diag: crashcpu2neg: on a modded game the verdict does not point at a mod or add-on' }
+    'Test passed: the second form of the processor error is named, an instruction that touches memory is not'
+    # next release, part 2 (task 31, a player's log, 12 Dec 2026): the crash report must carry the log of the game that crashed, read through
+    # the handle this game writes, not by file name. The stand-in reproduces the two-game condition: before it crashes
+    # it renames its own activity log (as a second game start does) and starts a fresh one with a marker line, so the
+    # NAME now points at the marker file. The crash log must hold the stand-in's own session header (read via the
+    # handle) and must NOT hold the marker (which only the by-name open would pick up).
+    Remove-Item $clf, "$t\W3CrashFix-report.html"
+    & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashlog | Out-Null; Clear-DumpOffer $t
+    $global:LASTEXITCODE = 0
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: crashlog: no crash log was made' }
+    if ($cl -notmatch 'W3CrashFix crash report\r?\nCrashed at: .*\(this PC''s time\)') { throw 'test_diag: crashlog: the crash log lacks its own summary header' }
+    if (-not $cl.Contains('---------------- full log of the crashed session ----------------')) { throw 'test_diag: crashlog: the crash log lacks the section for the crashed session''s log' }
+    if (-not $cl.Contains(' loaded, pid ')) { throw 'test_diag: crashlog: the crash log does not hold the stand-in''s own session header (read through the handle, so the rename did not lose it)' }
+    if ($cl -match 'SECOND GAME SESSION') { throw 'test_diag: crashlog: the crash log carries the log of the OTHER game - it was read by name, not through the handle of the game that crashed' }
+    'Test passed: the crash log holds the crashed game''s own log, not the other game''s'
+    # next release, part 3 (task 31, a player's log, 12 Dec 2026): the stand-in does nothing and ends (no crash); the mod's DllMain must
+    # then write exactly one close line, time-stamped like every other line, "game closed: the game process ended". The check is on the
+    # START of the line (time + "game closed: ...") with a pattern, so a wrong time format cannot slip through. This is the positive side
+    # of the pair; the "crash" test above is the negative side (a session that crashed must not get a close line).
+    Remove-Item $clf, "$t\W3CrashFix-report.html", "$t\*.log" -ErrorAction SilentlyContinue
+    $so = & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" close; $sx = $LASTEXITCODE; $global:LASTEXITCODE = 0
+    if ($sx -ne 0) { throw "test_diag: close: the stand-in did not end normally (exit code $sx): $so" }
+    $act = Get-Content "$t\W3CrashFix.activity.log" -Raw
+    $clz = ([regex]::Matches($act, '\d{2}:\d{2}:\d{2} \+[ ]{0,4}\d{1,5}s  game closed: the game process ended')).Count
+    if ($clz -ne 1) { throw "test_diag: close: the time-stamped close line must be there exactly once, it is there $clz time(s)" }
+    if (-not $act.Contains(' loaded, pid ')) { throw 'test_diag: close: the activity log lost the session header' }
+    if (Test-Path $clf) { throw 'test_diag: close: a close without a crash must not make a crash log' }
+    'Test passed: a close leaves one time-stamped close line, and a crashed session has none'
     # Known crash 3 (Onno, 8 Dec 2026: "yes, write the swap chain explanation for the next release"): the stand-in asks for
     # a swap chain that Windows refuses and stops with a breakpoint. The watch must log the error code, the report must show
     # known crash 3 and must not blame the 153 mods. With a good swap chain after the bad one it is an ordinary crash.
@@ -517,7 +598,19 @@ if ($code -eq 0) {
     if ($cl.Contains("W3CrashFix's own code is in the call stack")) { throw 'test_diag: crashdeep: the report takes its own thread for the crashed one' }
     if ($cl.Contains('was not finished within 40 s')) { throw 'test_diag: crashdeep: the report took longer than 40 s' }
     if (-not (Get-Content "$t\W3CrashFix-report.html" -Raw).Contains('stack overflow')) { throw 'test_diag: crashdeep: the report page lacks the stack overflow' }
+    if ($cl.Contains('one function asked for')) { throw 'test_diag: crashdeep: functions calling each other are reported as one request that is too big' }
     'Test passed: a stack overflow gets a full crash report, and the game still ends when that report gets stuck'
+    # One request for more stack than there is (a player's 3.7.0 report, 12 Dec 2026): the verdict must say that, with the
+    # amount (1 GB in this test), and must not say that functions kept calling each other.
+    Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+    $dp = Start-Process "$PWD\$t\witcher3.exe" -ArgumentList "`"$PWD\$t\W3CrashFix.asi`" crashbig" -WindowStyle Hidden -PassThru
+    if (-not $dp.WaitForExit(90000)) { $dp.Kill(); throw 'test_diag: crashbig: the stand-in hung after a stack overflow' }
+    Clear-DumpOffer $t
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if ($cl -notmatch 'Crash: exception 0xC00000FD \(stack overflow\) at witcher3\.exe\+0x') { throw 'test_diag: crashbig: the summary does not show the stack overflow' }
+    if ($cl -notmatch 'one function asked for 1048576 KB \(1024 MB\) of stack memory at once, while this part of the game has \d+ KB') { throw 'test_diag: crashbig: the verdict does not say that one request was too big' }
+    if ($cl.Contains('keep calling each other')) { throw 'test_diag: crashbig: the verdict still says that functions keep calling each other' }
+    'Test passed: one request for more stack than there is gets its own explanation'
     Remove-Item $mods, $dlc -Recurse -Force
     # 3.1.0 add-on hint: a crash inside a stand-in tw3se.dll (built from src\test_addon.c, named tw3se.dll, with a
     # version resource) must be named in the call stack, and the verdict must carry the hint for the version that is
@@ -568,6 +661,25 @@ END
     }
     # positive case: tw3se.dll 1.4.4.0 is in the table
     $clA = CrashAddon '1.4.4.0'
+    # Mods from a mod manager's own folder (a player's report, 12 Dec 2026): the same stand-in add-on, loaded from a "mods"
+    # folder outside the game folder. The report must say that its list may not be complete, without naming the file; the
+    # run above (no such file) must not say it.
+    if ($code -eq 0) {
+        if ($clA.Contains('Mod manager:')) { throw 'test_diag: the report names a mod manager without a file from outside the game folder' }
+        $mm = Join-Path ([IO.Path]::GetTempPath()) 'w3cf-modmanager-test'
+        New-Item -ItemType Directory -Force "$mm\mods\Some Mod" | Out-Null
+        Copy-Item "$t\tw3se.dll" "$mm\mods\Some Mod\ManagedTest.asi" -Force
+        Remove-Item $clf, "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+        & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashmanaged "$mm\mods\Some Mod\ManagedTest.asi" | Out-Null; Clear-DumpOffer $t
+        $global:LASTEXITCODE = 0
+        Remove-Item $mm -Recurse -Force
+        $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+        foreach ($need in 'In-game mods in the game folder: none', 'Mod manager: 1 file(s) loaded from a "mods" folder outside the game folder', "that W3CrashFix can see, and probably more from a mod manager's own folder", 'switch off half of your mods') {
+            if (-not $cl.Contains($need)) { throw "test_diag: with a file from a mod manager's folder, the crash log lacks '$need'" }
+        }
+        if ($cl.Contains('ManagedTest')) { throw 'test_diag: the report names the file from the mod manager''s folder' }
+        'Test passed: mods from a mod manager''s own folder are noticed'
+    }
     if ($clA -notmatch 'Files in the call stack: [^\r\n]*tw3se\.dll 1\.4\.4\.0') { throw 'test_diag: with tw3se.dll 1.4.4.0 the crash log does not list "tw3se.dll 1.4.4.0" in the call stack' }
     if ($clA -notmatch 'The script extender tw3se\.dll 1\.4\.4\.0 is in the call stack') { throw 'test_diag: with tw3se.dll 1.4.4.0 the verdict does not carry the add-on hint' }
     # negative case: tw3se.dll 1.4.5.0 is not in the table - no hint
@@ -648,6 +760,41 @@ END
             if ($state -ne 'guardoff' -and (-not $tipMod -or $tipOff)) { throw "test_diag: known crash 1 ($state): the tip is not ""another mod changed the same function""" }
         }
         'Test passed: known crash 1 with W3PtSlotFix.asi in the call stack (guard off, changed after, hooked first)'
+        # Known crashes 4 and 5 (16 Dec 2026; Onno: "Add hook and build"): the inventory figure (+0x1FA9A95) and the saved
+        # state of a place (+0x26D1B2A). The stand-in game has none of the game's code, so W3CF_TEST_KNOWN makes the crash
+        # count as one of them; for crash 4 with three states of the item lookup guard. The add-on in the call stack must
+        # be named, not blamed, as with the other game bugs.
+        function CrashKnown([string]$state) {
+            Remove-Item "$t\W3CrashFix crash report", "$t\W3CrashFix-report.html" -Recurse -Force -ErrorAction SilentlyContinue
+            $env:W3CF_TEST_KNOWN = $state
+            try { & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashaddon W3PtSlotFix.asi | Out-Null } finally { Remove-Item Env:W3CF_TEST_KNOWN }
+            $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+            $f = "$t\W3CrashFix crash report\W3CrashFix.crash.log"
+            if (-not (Test-Path $f)) { throw "test_diag: known crash ($state): no crash log" }
+            return (Get-Content $f -Raw)
+        }
+        $k4Tips = @{
+            '4off'    = 'Turn on W3CrashFix''s item lookup guard with GameBugGuard=1 in W3CrashFix.ini (the default)'
+            '4on'     = 'W3CrashFix''s item lookup guard was on, but this crash reached the same game function by another way, which the guard does not watch.'
+            '4broken' = 'W3CrashFix''s item lookup guard was not working in this session: the "item lookup guard" lines in the log say why.' }
+        foreach ($state in '4off', '4on', '4broken', '5') {
+            $c = CrashKnown $state
+            $what = if ($state -eq '5') { 'Known crash: The game crashed while it restored the saved state of a place' } else { 'Known crash: The game crashed while it built Geralt''s figure for the inventory screen.' }
+            if (-not $c.Contains($what)) { throw "test_diag: known crash $state`: the explanation is missing" }
+            if (-not $c.Contains('It is named here, not blamed: see the known crash below.')) { throw "test_diag: known crash $state`: the add-on is not named neutrally" }
+            if ($c.Contains('most likely caused by another mod')) { throw "test_diag: known crash $state`: the verdict blames the add-on for a game bug" }
+            if ($state -eq '5') {
+                if (-not $c.Contains('W3CrashFix cannot guard against it')) { throw 'test_diag: known crash 5: the "no guard" sentence is missing' }
+                if ($c.Contains('another mod or add-on is a likely cause')) { throw 'test_diag: known crash 5: mods are named as a likely cause' }
+            } else {
+                foreach ($k in $k4Tips.Keys) {
+                    $has = $c.Contains($k4Tips[$k])
+                    if ($k -eq $state -and -not $has) { throw "test_diag: known crash 4 ($state): its guard tip is missing" }
+                    if ($k -ne $state -and $has) { throw "test_diag: known crash 4 ($state): the guard tip for $k is shown" }
+                }
+            }
+        }
+        'Test passed: known crashes 4 (item lookup guard off, on, not working) and 5, with an add-on in the call stack named, not blamed'
         # 3.4.0 (Onno, 5 Dec 2026: "i also want to use it in test builds"): a usable id of the player's own in
         # W3CrashFix.ini stays there; the test build reports it with _1337testlulz added. An id that already holds
         # 1337testlulz is not usable, so the test build falls back to plain 1337testlulz.
@@ -750,8 +897,8 @@ END
         Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=Ciri_$now") -Encoding ascii -NoNewline
         & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" heap | Out-Null; $global:LASTEXITCODE = 0
         if ((Get-Content "$t\W3CrashFix.ini" -Raw).Contains('; The ReportId you entered')) { throw 'test_diag: the notice stayed after the user set a usable id' }
-        # 3.4.0: the mod maker's names can't be used in a report id, in any case and place. Released versions use a random id
-        # for that session only and leave W3CrashFix.ini as it is, without a notice; test builds use it (tested above).
+        # After 3.7.0 (Onno, 12 Dec 2026): the mod maker's names are no longer blocked in a report id; such an id is
+        # used as it is, like any other, and W3CrashFix.ini keeps it without a notice.
         foreach ($res in @("nxs_104Havoc_Havoc104_git_$rid", "hAvOc_$rid", "$($rid)-xhavocx")) {
             $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
             Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=$res" -replace '(?m)^; ReportId: [^\r\n]*', '; ReportId: an explanation of an earlier version') -Encoding ascii -NoNewline
@@ -759,16 +906,16 @@ END
             & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crash | Out-Null; Clear-DumpOffer $t
             $global:LASTEXITCODE = 0
             $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
-            if ((IniVal "$t\W3CrashFix.ini" 'ReportId') -ne $res) { throw "test_diag: a released version changed the reserved ReportId=$res in W3CrashFix.ini" }
-            if ($cl -notmatch 'Report id: [0-9A-F]{16}\r?\n') { throw "test_diag: a released version used the reserved id $res (or no random one)" }
-            if ((Get-Content "$t\W3CrashFix.ini" -Raw).Contains('; The ReportId you entered')) { throw "test_diag: a released version wrote a notice about the reserved id $res" }
+            if ((IniVal "$t\W3CrashFix.ini" 'ReportId') -ne $res) { throw "test_diag: ReportId=$res was changed in W3CrashFix.ini" }
+            if (-not $cl.Contains("Report id: $res`r") -and -not $cl.Contains("Report id: $res`n")) { throw "test_diag: the report id $res is not used in the crash log" }
+            if ((Get-Content "$t\W3CrashFix.ini" -Raw).Contains('; The ReportId you entered')) { throw "test_diag: a notice was written about the usable id $res" }
             # 3.7.0: the explanation of an earlier version is replaced here too (the first 3.7.0 build only took it out).
             $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
-            if (([regex]::Matches($iniText, '; ReportId: ')).Count -ne 1 -or $iniText.Contains('an explanation of an earlier version') -or $iniText -notmatch "; Anything else is replaced by a new random id\.\r?\nReportId=$res") { throw "test_diag: with the reserved id $res the explanation above ReportId= is missing, old or there twice" }
+            if (([regex]::Matches($iniText, '; ReportId: ')).Count -ne 1 -or $iniText.Contains('an explanation of an earlier version') -or $iniText -notmatch "; Anything else is replaced by a new random id\.\r?\nReportId=$res") { throw "test_diag: with ReportId=$res the explanation above ReportId= is missing, old or there twice" }
         }
         $iniText = Get-Content "$t\W3CrashFix.ini" -Raw
         Set-Content "$t\W3CrashFix.ini" ($iniText -replace '(?m)^ReportId=.*$', "ReportId=Ciri_$now") -Encoding ascii -NoNewline
-        'Test passed: reserved names in the report id (released versions: random id for the session, ini untouched)'
+        'Test passed: the mod maker''s name in a report id is used as it is'
     }
     Remove-Item "$t\W3CrashFix.ini"
     # License dialog (since 3.0.0 the released mod itself; it is shown on every game version): without an acceptance in W3CrashFix.ini the mod asks. The test program presses the buttons
@@ -850,6 +997,51 @@ END
     if (-not $ll.Contains('license: declined - the mod''s file was renamed')) { throw 'test_diag: license log lacks the decline line' }
     if ($ll.Contains('hooks installed') -or $ll.Contains('crash handler')) { throw 'test_diag: the mod started working although the license was declined' }
     'Test passed: diagnostic, caller names, crash report, report id, in-game mods, settings file, license dialog and crash-dump offer'
+    # Task 33 (Onno, 15 Dec 2026: the crash in the main menu, a few seconds in, left no report): the game takes the
+    # mod's top-level filter's place, and a crash a few seconds later. The stand-in overwrites the process's top-level
+    # filter with a foreign one (that stands in for the game's own reporter, which handles the crash and ends the
+    # process, so the mod never gets to it), waits through a gap the old code's 30 s check could not reach, and
+    # crashes. Old code: the foreign filter is in front at crash time, so no report is made. New code: the 2 s check
+    # has put the mod's filter back in front, so the mod reports first and then hands over to the foreign one. The
+    # run FAILS when no crash log is made, so it fails on the old code and passes on the new (a test that fails
+    # first). Placed at the end of this section on purpose: it makes a fresh crash log and report page, and restores
+    # the settings file exactly as it was; nothing after it reads those, so it cannot disturb the checks that came
+    # before it.
+    Remove-Item "$t\W3CrashFix crash report" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+    $cgIni = "$t\W3CrashFix.ini"; $cgKeep = if (Test-Path $cgIni) { [IO.File]::ReadAllText($cgIni) } else { $null }   # the earlier tests may leave no settings file
+    Set-Content "$t\W3CrashFix.ini" "[W3CrashFix]`r`nLicenseAccepted=$licId`r`nOpenReportPage=0" -Encoding ascii   # accepted, no dialog, no page
+    $so = & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashguard | Out-Null; $sx = $LASTEXITCODE; $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+    if ($null -ne $cgKeep) { [IO.File]::WriteAllText($cgIni, $cgKeep) } else { Remove-Item $cgIni -ErrorAction SilentlyContinue }   # restore the settings file exactly as it was before this test
+    if ($sx -eq 0) { throw 'test_diag: crashguard: the stand-in did not crash (exit code 0): a crash in the gap was expected' }
+    # The foreign handler ends the process with 55. Seeing 55 proves the mod reported first and then handed over to
+    # the game's own reporter (the foreign one ran after us). Any other code would mean the foreign one never got its
+    # turn (or that our own report took the crash), which is the re-entry bug task 33 round 2 closes.
+    if ($sx -ne 55) { $got = "$sx"; throw "test_diag: crashguard: expected exit code 55 (the foreign handler ran after our report) but got $got - the game's own reporter did not get its turn after the report" }
+    $cl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cl) { throw 'test_diag: crashguard: no crash log was made - the foreign handler was in front at crash time and no 2 s check put the mod''s filter back in front (task 33)' }
+    if (-not $cl.Contains('!!!! CRASH: exception 0xC0000005')) { throw 'test_diag: crashguard: the crash log lacks the crash line' }
+    if (-not $cl.Contains('Crash: exception 0xC0000005 (access violation, writing address 0x0) at witcher3.exe+0x')) { throw 'test_diag: crashguard: the crash log lacks the crash address' }
+    'Test passed: a crash a few seconds after the game took our top-level filter''s place still gets a report (task 33)'
+    # Task 33 r2 (case a, the re-entry the old code could loop in): the game's way of calling our filter back.
+    # The stand-in replaces the mod's top-level filter with one that SAVES the mod's filter (g_callingSaved, like the
+    # game does), and when it gets the crash it calls the saved one back and acts on the answer, like a real reporter:
+    # "nothing to add" (EXCEPTION_CONTINUE_SEARCH) -> the game's own reporter runs, it ends the process with 57;
+    # "handled" (EXCEPTION_EXECUTE_HANDLER) -> the mod claimed it, so the game's reporter does not run, it ends with 59.
+    # New code: the mod's re-entry sees g_inPrevThis (we are inside its own hand-off, a per-thread flag since round 3)
+    # and answers "nothing to add" -> 57.
+    # Round 1: the mod's re-entry answers "handled" -> 59. So this test fails on the present (round 1) code and passes
+    # on the new. build.ps1 checks for 57.
+    Remove-Item "$t\W3CrashFix crash report" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item "$t\W3CrashFix-report.html" -ErrorAction SilentlyContinue
+    $cbIni = "$t\W3CrashFix.ini"; $cbKeep = if (Test-Path $cbIni) { [IO.File]::ReadAllText($cbIni) } else { $null }   # the earlier tests may leave no settings file
+    Set-Content "$t\W3CrashFix.ini" "[W3CrashFix]`r`nLicenseAccepted=$licId`r`nOpenReportPage=0" -Encoding ascii
+    $cb = & "$t\witcher3.exe" "$PWD\$t\W3CrashFix.asi" crashback | Out-Null; $cbx = $LASTEXITCODE; $global:LASTEXITCODE = 0; Clear-DumpOffer $t
+    if ($null -ne $cbKeep) { [IO.File]::WriteAllText($cbIni, $cbKeep) } else { Remove-Item $cbIni -ErrorAction SilentlyContinue }   # restore the settings file exactly as it was before this test
+    if ($cbx -ne 57) { $got = "$cbx"; throw "test_diag: crashback: expected exit code 57 (the re-entry answered 'nothing to add', so the game's reporter ended the process) but got $got - the re-entry claimed the crash (task 33 r2, case a)" }
+    $cbcl = if (Test-Path $clf) { Get-Content $clf -Raw } else { '' }
+    if (-not $cbcl.Contains('!!!! CRASH: exception 0xC0000005')) { throw 'test_diag: crashback: the crash log lacks the crash line - the mod did not report before the re-entry' }
+    'Test passed: a handler that calls our filter back gets the "nothing to add" answer (no loop, the game''s reporter still runs) (task 33 r2, case a)'
 } elseif ($code -eq 3) { 'Test passed: diagnostic (no D3D12 device here, caller names not tested)' }
 else { throw "test_diag exited with $code`: $out" }
 

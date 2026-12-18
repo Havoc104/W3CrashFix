@@ -1,6 +1,7 @@
 build/
 dist/
-tools/
+tools/*
+!tools/Check-Guards.py
 logs/
 *.log
 *.csv
