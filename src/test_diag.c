@@ -478,6 +478,13 @@ int wmain(int argc, wchar_t **argv) {
         Sleep(200);
         *(volatile int *)0 = 1;
     }
+    // Argument "crashill" (3.9.0, no AVX): an illegal instruction inside this program (ud2). With W3CF_TEST_NOAVX set, the
+    // mod must write the report from the first notice and name the missing AVX; without it, it is an ordinary crash.
+    if (argc > 2 && !wcscmp(argv[2], L"crashill")) {
+        SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+        Sleep(200);
+        __asm__ volatile ("ud2");
+    }
     // Argument "close" (task 31, part 3, a player's log, 12 Dec 2026): the stand-in does nothing and ends normally. The process
     // ending must make the mod's DllMain write exactly one "game closed: the game process ended ..." line to the activity log.
     // A small sleep first: the mod's init thread is still logging by then, and the close line must come out on top

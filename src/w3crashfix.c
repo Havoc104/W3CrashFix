@@ -16,10 +16,12 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <stdio.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <cpuid.h>
 #include <dbghelp.h>     // only the types of MiniDumpWriteDump; dbghelp.dll is loaded at run time, see "crash dump"
 
 // ---------------------------------------------------------------- dinput8 proxy
@@ -526,6 +528,37 @@ static void game_version(void) {
     }
 }
 
+// ---------------------------------------------------------------- the processor (3.9.0; Onno, 24 Dec 2026)
+// Its name goes into the log and the report, and whether it can run AVX instructions. The game is built with them: a
+// player's game stopped at its start with "illegal instruction" at 5.0.17 +0x280041F, which is vmovaps, an AVX instruction.
+// No report was written then, only the first notice. So without AVX the first illegal instruction inside the game is
+// reported right away, from the first notice (see avx_notice): no handler can make the game go on after that.
+static char g_cpuName[64] = "not known";
+static int g_avx = 1;                                // 0: the processor has no AVX, or it is switched off in Windows or the BIOS
+static void cpu_info(void) {
+    unsigned a, b, c, d, r[12];
+    int os = 0, avx = 0, avx2 = 0;
+    if (__get_cpuid(1, &a, &b, &c, &d)) {
+        if (c & (1u << 27)) {                        // OSXSAVE: Windows saves the wide registers; which ones is in XCR0
+            unsigned lo, hi; __asm__ volatile (".byte 0x0f,0x01,0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
+            os = (lo & 6) == 6;
+        }
+        avx = (c >> 28) & 1;
+    }
+    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) avx2 = (b >> 5) & 1;
+    if (__get_cpuid(0x80000002, r, r + 1, r + 2, r + 3) && __get_cpuid(0x80000003, r + 4, r + 5, r + 6, r + 7) && __get_cpuid(0x80000004, r + 8, r + 9, r + 10, r + 11)) {
+        char n[49]; memcpy(n, r, 48); n[48] = 0;
+        const char *p = n; while (*p == ' ') p++;
+        size_t l = strlen(p); while (l && p[l - 1] == ' ') l--;
+        if (l) snprintf(g_cpuName, sizeof g_cpuName, "%.*s", (int)l, p);
+    }
+#ifdef W3_CRASHTEST
+    char t[4]; if (GetEnvironmentVariableA("W3CF_TEST_NOAVX", t, sizeof t)) { avx = avx2 = 0; logf("TEST: W3CF_TEST_NOAVX - as if this processor had no AVX"); }
+#endif
+    g_avx = avx && os;
+    logf("processor: %s; AVX %s, AVX2 %s", g_cpuName, !avx ? "NO" : !os ? "SWITCHED OFF (in Windows or the BIOS)" : "yes", avx2 && os ? "yes" : "NO");
+    if (!g_avx) logf("processor: The Witcher 3: Wild Hunt Remastered uses AVX instructions, and this PC can't run them, so the game will most likely stop at its start. W3CrashFix can't change that");
+}
 // ---------------------------------------------------------------- game bug guard (3.2.0, code search 3.3.0; Onno, 3 Dec 2026)
 // Found in Onno's crash dump of 3 Dec 2026 (witcher3.exe+0x1F1D509, 4 mods) and matching a player's crash log
 // (+0x1EFB491, 35 mods): the same call chain, right after loading. Two functions of the game take a slot number that
@@ -2470,10 +2503,219 @@ static void il_watch(void) {                         // called by sg_watch: ever
     if (!seen) event_add("item lookup guard passed over an unknown item number (%lu)", (unsigned long)(ULONG)g_il->id);
     seen = n;
 }
+// ---------------------------------------------------------------- save text guard and frame guard (3.9.0, EXPERIMENTAL; Onno, 24 Dec 2026: "yes and build the test version")
+// SAVE TEXT GUARD. Eight players crashed while loading a save, three of them without mods: a stack overflow at +0x1A5BE77,
+// called from +0x26C978E. The game's text reader +0x26C96D0 reads a length, and for a text of one byte per letter (a
+// negative length) it puts all letters on the stack. The save's list of installed mods (read by +0x1F85DAA, through the
+// value reader +0x255AB30) held a name of 50,331,678 letters; in one report 33,554,452. The stack is 32 MB, so that never
+// fits. Read in two crash dumps: the save really holds that length, so the game wrote it that way; why is not known.
+// The guard sits at +0x26C970B, right after the length is read. Only when the stream is the save reader (its method table
+// is +0x3A1EEC8) and the length is -32 MB or beyond (it can only crash), the length becomes 0: the game then takes its own way
+// out for an empty text. The value reader jumps to the end of the value by itself (+0x255AD71), so what follows is read
+// from the right place. Lost: one name in the list used for the "missing mods" warning.
+// FRAME GUARD. Two players (one without mods) crashed at +0x32FBC8, writing address 0x8, and a third (without mods) at +0x32FBB3. A worker job (+0x32FBA0) follows a
+// frame through its steps and at the end marks the frame's progress object as finished: it reads the pointer
+// [frame+0x53D8] again and stores 3 at +8. When the game cleans up the frame (+0x1C007F0) it does that same step itself
+// (+0x1C00838: stores 3), then releases the object and sets the pointer to 0. If that comes just before the job's last
+// step, the job writes through 0. The game's own other uses all test for 0 first. The guard sits at +0x32FBC3: with a
+// pointer it goes on as before, with 0 it passes over the one store, which the clean-up has already done.
+// FRAME GUARD, FIRST CHECK (Onno, 25 Dec 2026: "yes"). The third player's crash is the same bug a moment earlier: the clean-up
+// was over before the job began, so the job's FIRST read of the pointer (+0x32FBAC) gave 0 and the call through it crashed at
+// +0x32FBB3. A second small guard at +0x32FBAC does that read itself; with 0 it goes to the end of the function, because
+// there is no object left to call or to mark. The caller (+0x1D5FFD4) does not use what the function returns.
+// Both only on the tested 5.0.17 code (no code search yet); same setting as the game bug guard. Neither stub touches the
+// stack, so call stacks through these functions stay readable.
+// Test builds: Ctrl+Alt+Shift+1, +2 and +3 (the first check) call the game's own functions with exactly these situations.
+#define SV_CODE  0x26C96FCu
+#define SV_SITE  0x26C970Bu                          // mov ecx,[rbp+0x38] / test ecx,ecx (5 bytes)
+#define SV_FN    0x26C96D0u                          // the text reader
+#define SV_VT    0x3A1EEC8u                          // the save reader's method table
+#define SV_FAULT 0x1A5BE77u                          // the compiler's stack check: any stack overflow can end here
+#define FR_FN    0x32FBA0u
+#define FR_SITE  0x32FBC3u                           // mov eax,3 (5 bytes)
+#define FR_SKIP  0x32FBCBu                           // after the store
+#define FR_FAULT 0x32FBC8u                           // xchg [rcx+8],eax: the players' crash
+#define FR_SITE1 0x32FBACu                           // mov rcx,[rax+0x53D8] (7 bytes), the first read
+#define FR_FAULT1 0x32FBB3u                          // mov rax,[rcx]: the third player's crash
+#define FR_HALF  25                                  // +0x32FBA0 .. +0x32FBB8 for the first check, the rest for the second
+static const unsigned char sv_code[] = {             // +0x26C96FC .. +0x26C971B
+    0x48,0x8d,0x55,0x38,0x89,0x5d,0x38,0x48,0x8b,0xce,0xe8,0x15,0x0c,0x04,0x00,0x8b,0x4d,0x38,0x85,0xc9,0x0f,0x84,0xfd,0x02,0x00,0x00,0x8b,0xc1,0x79,0x02,0xf7,0xd8 };
+static const unsigned char fr_code[] = {             // +0x32FBA0 .. +0x32FBD0, the whole function
+    0x40,0x53,0x48,0x83,0xec,0x20,0x48,0x8b,0x01,0x48,0x8b,0xd9,0x48,0x8b,0x88,0xd8,0x53,0x00,0x00,0x48,0x8b,0x01,0xff,0x50,0x18,
+    0x48,0x8b,0x03,0x48,0x8b,0x88,0xd8,0x53,0x00,0x00,0xb8,0x03,0x00,0x00,0x00,0x87,0x41,0x08,0x48,0x83,0xc4,0x20,0x5b,0xc3 };
+typedef struct { void *volatile vt; volatile LONG cnt, val; } XgData;   // the save reader's table; steps in; the last length
+typedef struct {
+    const char *name, *state; unsigned code, site; const unsigned char *bytes; size_t n, len;   // len: bytes replaced at the site
+    XgData *d; unsigned char jmp[5]; LONG seen; int changed;
+} XGuard;
+static XGuard g_sv = { "save text guard", "not checked", SV_CODE, SV_SITE, sv_code, sizeof sv_code, 5, NULL, {0}, 0, 0 };
+// The frame guard's two sites are in one function. Each checks its own half of it, so neither sees the other's jump.
+static XGuard g_f1 = { "frame guard, first check", "not checked", FR_FN, FR_SITE1, fr_code, FR_HALF, 7, NULL, {0}, 0, 0 };
+static XGuard g_fr = { "frame guard", "not checked", FR_FN + FR_HALF, FR_SITE, fr_code + FR_HALF, sizeof fr_code - FR_HALF, 5, NULL, {0}, 0, 0 };
+static int xg_seal(unsigned char *m, int ok) {
+    DWORD old;
+    ok = ok && VirtualProtect(m, 0x1000, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), m, 0x1000);
+    return ok;
+}
+// At the site: [rbp+0x38] = the length just read, rsi = the stream; rax, rcx, rdx and r8 to r11 are free (a call just returned).
+static int sv_make_stub(unsigned char *m, void *cont, void *vt) {
+    XgData *d = (XgData *)(m + 0x1000);
+    static const unsigned char stub[] = {
+        0x8B,0x4D,0x38,                 //  0 mov ecx,[rbp+0x38]
+        0x81,0xF9,0x00,0x00,0x00,0xFE,  //  3 cmp ecx,-0x2000000    (32 MB, one byte per letter)
+        0x7F,0x1E,                      //  9 jg 41
+        0x48,0x8B,0x05,0,0,0,0,         // 11 mov rax,[rip+vt]
+        0x48,0x39,0x06,                 // 18 cmp [rsi],rax         (the save reader?)
+        0x75,0x12,                      // 21 jne 41
+        0xF0,0xFF,0x05,0,0,0,0,         // 23 lock inc dword [rip+cnt]
+        0x89,0x0D,0,0,0,0,              // 30 mov [rip+val],ecx
+        0x31,0xC9,                      // 36 xor ecx,ecx
+        0x89,0x4D,0x38,                 // 38 mov [rbp+0x38],ecx
+        0x85,0xC9,                      // 41 test ecx,ecx          (the game's own test, for the je that follows)
+        0xE9,0,0,0,0 };                 // 43 jmp cont
+    memcpy(m, stub, sizeof stub);
+    d->vt = vt;
+    return xg_seal(m, sg_rel(m + 14, m + 18, (void *)&d->vt) && sg_rel(m + 26, m + 30, (void *)&d->cnt)
+                      && sg_rel(m + 32, m + 36, (void *)&d->val) && sg_rel(m + 44, m + 48, cont));
+}
+static int fr_make_stub(unsigned char *m, void *cont, void *skip) {
+    XgData *d = (XgData *)(m + 0x1000);
+    static const unsigned char stub[] = {
+        0x48,0x85,0xC9,                 //  0 test rcx,rcx
+        0x74,0x0A,                      //  3 je 15
+        0xB8,0x03,0x00,0x00,0x00,       //  5 mov eax,3
+        0xE9,0,0,0,0,                   // 10 jmp cont              (the game's own store)
+        0xF0,0xFF,0x05,0,0,0,0,         // 15 lock inc dword [rip+cnt]
+        0xE9,0,0,0,0 };                 // 22 jmp skip
+    memcpy(m, stub, sizeof stub);
+    return xg_seal(m, sg_rel(m + 11, m + 15, cont) && sg_rel(m + 18, m + 22, (void *)&d->cnt) && sg_rel(m + 23, m + 27, skip));
+}
+// The first check: rax = the frame. The game's own read, then its call (cont) or the end of the function (skip).
+static int f1_make_stub(unsigned char *m, void *cont, void *skip) {
+    XgData *d = (XgData *)(m + 0x1000);
+    static const unsigned char stub[] = {
+        0x48,0x8B,0x88,0xD8,0x53,0,0,   //  0 mov rcx,[rax+0x53D8]
+        0x48,0x85,0xC9,                 //  7 test rcx,rcx
+        0x74,0x05,                      // 10 je 17
+        0xE9,0,0,0,0,                   // 12 jmp cont
+        0xF0,0xFF,0x05,0,0,0,0,         // 17 lock inc dword [rip+cnt]
+        0xE9,0,0,0,0 };                 // 24 jmp skip
+    memcpy(m, stub, sizeof stub);
+    return xg_seal(m, sg_rel(m + 13, m + 17, cont) && sg_rel(m + 20, m + 24, (void *)&d->cnt) && sg_rel(m + 25, m + 29, skip));
+}
+#ifdef W3_CRASHTEST
+// Test builds: the real stubs, run from a few bytes that stand in for the game's code around them.
+static void xg_stubtest(void) {
+    static const unsigned char svAround[] = {
+        0x56, 0x55, 0x48,0x89,0xCE, 0x48,0x89,0xD5,     //  0 push rsi / push rbp / mov rsi,rcx / mov rbp,rdx
+        0xE9,0,0,0,0,                                   //  8 jmp stub
+        0x8B,0xC1, 0x75,0x05, 0xB8,0x55,0x55,0,0,       // 13 mov eax,ecx / jne 22 / mov eax,0x5555   (0x5555: the "empty" way out)
+        0x5D, 0x5E, 0xC3 };                             // 22 pop rbp / pop rsi / ret
+    static const unsigned char frAround[] = { 0xE9,0,0,0,0, 0x87,0x41,0x08, 0xC3 };   // jmp stub / xchg [rcx+8],eax / ret
+    static const struct { int len, own, want, hit; } sv[] = {
+        { -30, 1, -30, 0 }, { 0, 1, 0x5555, 0 }, { 50000000, 1, 50000000, 0 }, { -0x1FFFFFF, 1, -0x1FFFFFF, 0 },
+        { -0x300001E, 1, 0x5555, 1 }, { -0x2000014, 1, 0x5555, 1 }, { INT_MIN, 1, 0x5555, 1 }, { -0x300001E, 0, -0x300001E, 0 } };
+    char fail[140] = "";
+    static int vtA, vtB;
+    unsigned char *m = (unsigned char *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m) { memcpy(m + 128, svAround, sizeof svAround); sg_rel(m + 128 + 9, m + 128 + 13, m); }
+    if (!m || !sv_make_stub(m, m + 128 + 13, &vtA)) lstrcpyA(fail, "the stub could not be made");
+    XgData *d = (XgData *)(m + 0x1000);
+    for (size_t i = 0; i < sizeof sv / sizeof sv[0] && !fail[0]; i++) {
+        void *stream[2] = { sv[i].own ? (void *)&vtA : (void *)&vtB, NULL };
+        int frame[32] = { 0 }; LONG before = d->cnt;
+        frame[14] = sv[i].len;                           // [rbp+0x38]
+        int got = ((int (*)(void *, void *))(void *)(m + 128))(stream, frame);
+        if (got != sv[i].want || d->cnt - before != sv[i].hit || frame[14] != (sv[i].hit ? 0 : sv[i].len) || (sv[i].hit && d->val != sv[i].len))
+            snprintf(fail, sizeof fail, "length %d, %s: returned %d, stepped in %ld, length after %d", sv[i].len, sv[i].own ? "save reader" : "another reader", got, d->cnt - before, frame[14]);
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
+    if (fail[0]) logf("save text guard: stub test FAILED - %s", fail); else logf("save text guard: stub test passed (8 lengths and readers)");
+    fail[0] = 0;
+    m = (unsigned char *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m) { memcpy(m + 128, frAround, sizeof frAround); sg_rel(m + 128 + 1, m + 128 + 5, m); }
+    if (!m || !fr_make_stub(m, m + 128 + 5, m + 128 + 8)) lstrcpyA(fail, "the stub could not be made");
+    else {
+        d = (XgData *)(m + 0x1000);
+        int obj[4] = { 7, 7, 1, 7 };
+        ((void (*)(void *))(void *)(m + 128))(obj);
+        if (obj[2] != 3 || obj[1] != 7 || obj[3] != 7 || d->cnt) snprintf(fail, sizeof fail, "with an object: mark %d, stepped in %ld", obj[2], d->cnt);
+        else { ((void (*)(void *))(void *)(m + 128))(NULL); if (d->cnt != 1) snprintf(fail, sizeof fail, "without an object: stepped in %ld", d->cnt); }
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
+    if (fail[0]) logf("frame guard: stub test FAILED - %s", fail); else logf("frame guard: stub test passed (with and without the object)");
+    fail[0] = 0;
+    // mov rax,rcx / jmp stub / cont: mov eax,1 / ret / skip: mov eax,2 / ret
+    static const unsigned char f1Around[] = { 0x48,0x89,0xC8, 0xE9,0,0,0,0, 0xB8,1,0,0,0, 0xC3, 0xB8,2,0,0,0, 0xC3 };
+    m = (unsigned char *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (m) { memcpy(m + 128, f1Around, sizeof f1Around); sg_rel(m + 128 + 4, m + 128 + 8, m); }
+    if (!m || !f1_make_stub(m, m + 128 + 8, m + 128 + 14)) lstrcpyA(fail, "the stub could not be made");
+    else {
+        d = (XgData *)(m + 0x1000);
+        static unsigned char frame[0x53E0];
+        *(void **)(void *)(frame + 0x53D8) = frame;
+        int with = ((int (*)(void *))(void *)(m + 128))(frame); LONG c1 = d->cnt;
+        *(void **)(void *)(frame + 0x53D8) = NULL;
+        int without = ((int (*)(void *))(void *)(m + 128))(frame);
+        if (with != 1 || c1 || without != 2 || d->cnt != 1) snprintf(fail, sizeof fail, "with an object: way %d, stepped in %ld; without: way %d, stepped in %ld", with, c1, without, d->cnt);
+    }
+    if (m) VirtualFree(m, 0, MEM_RELEASE);
+    if (fail[0]) logf("frame guard, first check: stub test FAILED - %s", fail); else logf("frame guard, first check: stub test passed (with and without the object)");
+}
+#endif
+static void xg_install(XGuard *g, int wanted) {
+    if (!g_base) { g->state = "not this program"; return; }
+    unsigned char *site = g_base + g->site; const unsigned char *code = g_base + g->code;
+    size_t at = g->site - g->code;
+    if (!readable(code, g->n) || memcmp(code, g->bytes, at) || memcmp(code + at + g->len, g->bytes + at + g->len, g->n - at - g->len)) {
+        g->state = "off (not the tested 5.0.17 code)";
+        logf("%s: not installed - the game's code at witcher3.exe+0x%X is not that of 5.0.17 (patch 5.02); this guard has no code search yet", g->name, g->code);
+        return;
+    }
+    if (memcmp(site, g->bytes + at, g->len)) {
+        g->state = "off (another mod or add-on had already changed the game's code)";
+        logf("%s: not installed - another mod or add-on changed the game's code at witcher3.exe+0x%X before W3CrashFix loaded. Patching over its change could break both, so the guard stays off", g->name, g->site);
+        return;
+    }
+    if (!wanted) { g->state = "off (GameBugGuard=0)"; logf("%s: off (GameBugGuard=0 in W3CrashFix.ini) - the game's code is not touched", g->name); return; }
+    unsigned char *m = sg_alloc_near();
+    if (!m) { g->state = "off (no memory near the game)"; logf("%s: not installed - no memory within 2 GB of the game", g->name); return; }
+    int ok = g == &g_sv ? sv_make_stub(m, site + g->len, g_base + SV_VT)
+           : (g == &g_f1 ? f1_make_stub : fr_make_stub)(m, site + g->len, g_base + FR_SKIP);
+    if (!ok || !sg_jump(site, g->len, m)) {
+        g->state = "off (patching failed)";
+        logf("%s: could not be installed (witcher3.exe+0x%X, memory at %p, error %lu)", g->name, g->site, (void *)m, GetLastError());
+        return;
+    }
+    memcpy(g->jmp, site, 5);
+    g->d = (XgData *)(m + 0x1000);
+    g->state = "on";
+    if (g == &g_sv) logf("save text guard: on (experimental) - a text in a save with an impossible length (32 MB or more) is read as an empty one instead of crashing the game (witcher3.exe+0x%X, stub at %p); each time is logged", g->site, (void *)m);
+    else if (g == &g_f1) logf("frame guard, first check: on (experimental) - when the game has cleaned up a frame before its last job begins, that job is passed over instead of crashing at witcher3.exe+0x%X (stub at %p); each time is logged", FR_FAULT1, (void *)m);
+    else logf("frame guard: on (experimental) - when the game has already cleaned up a frame, the job that would still mark it as finished passes over that instead of crashing at witcher3.exe+0x%X (stub at %p); each time is logged", FR_FAULT, (void *)m);
+}
+static void xg_watch(XGuard *g) {                    // called by sg_watch: every 2 seconds and on the crash path
+    if (!g->d) return;
+    const unsigned char *p = g_base + g->site;
+    if (!g->changed && memcmp(p, g->jmp, 5)) {
+        g->changed = 1;
+        g->state = "changed by another mod or add-on after it was installed";
+        logf("%s: another mod or add-on changed the guard's jump at witcher3.exe+0x%X after W3CrashFix installed it (bytes now %02X %02X %02X %02X %02X)", g->name, g->site, p[0], p[1], p[2], p[3], p[4]);
+        event_add("%s changed by another mod or add-on", g->name);
+    }
+    LONG n = g->d->cnt;
+    if (n == g->seen) return;
+    if (g == &g_sv) logf("save text guard: read %ld text(s) with an impossible length in a save as empty since the last check (%ld this session), the last length %lld - without the guard the game would have crashed with a stack overflow at witcher3.exe+0x%X", n - g->seen, n, -(long long)g->d->val, SV_FAULT);
+    else if (g == &g_f1) logf("frame guard, first check: passed over the last job of a frame that was already cleaned up %ld time(s) since the last check (%ld this session) - without the guard the game would have crashed at witcher3.exe+0x%X", n - g->seen, n, FR_FAULT1);
+    else logf("frame guard: passed over the last step of a frame that was already cleaned up %ld time(s) since the last check (%ld this session) - without the guard the game would have crashed at witcher3.exe+0x%X", n - g->seen, n, FR_FAULT);
+    if (!g->seen) event_add("%s stepped in", g->name);
+    g->seen = n;
+}
 // Called every 2 seconds (watch_events) and on the crash path: one line per function that skipped since the last look.
 static void sg_watch(void) {
     static LONG seenA, seenB;
-    tl_watch(); ol_watch(); il_watch();
+    tl_watch(); ol_watch(); il_watch(); xg_watch(&g_sv); xg_watch(&g_f1); xg_watch(&g_fr);
     if (!g_sg) return;
     // The guard's own jumps still in place? Another mod or add-on that hooks A or B after W3CrashFix replaces them
     // (see g_sgHookedFirst). Logged once; the guard may then not be called any more, or called by that mod's code.
@@ -2532,9 +2774,10 @@ static LONG tg_total(void) {
 // short summary on top, and writes W3CrashFix-report.html next to it and opens that page. The page shows the summary
 // and two ways to report it (a pre-filled GitHub issue, or copy the summary and open the Nexus page). Nothing is
 // sent by the mod itself. OpenReportPage=0 in W3CrashFix.ini stops the page from opening.
+// OpenLogFolder=1 also opens the crash log's folder (off by default).
 // <mod version>-<game version it was tested with> (Onno, 26 Nov 2026: "5.0.16 meant tested with and i want to keep it
 // in for the new version we test with"). 5.0.17 is the file version of game patch 5.02 (the menu says 5.02).
-#define W3CF_VERSION "3.8.0-5.0.17"
+#define W3CF_VERSION "3.9.0-5.0.17"
 static const char *g_flavor = "";
 static char g_adapterName[192] = "unknown";
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter;
@@ -2791,7 +3034,8 @@ static unsigned long long so_big_request(const CONTEXT *c, unsigned long long *t
 //   [W3CrashFix]
 //   LicenseAccepted=GPL-3      the license text the user accepted (W3CF_LICENSE_ID); written by the mod or the installer
 //   ReportId=0123456789ABCDEF  the random report id (see below)
-//   OpenReportPage=1           0 = after a crash only the crash log is saved; no report page opens
+//   OpenReportPage=1           0 = after a crash the report page does not open; the crash log is still saved
+//   OpenLogFolder=0            1 = after a crash an Explorer window opens on the crash log's folder (for dragging the file)
 //   GpuCrashDetails=1          1 = switch on D3D12's DRED, so a GPU crash report says which GPU work was unfinished
 //                              (since 2.0.0; on by default since 2.3.0; no measurable frame-rate
 //                              cost in Onno's test; see "GPU state")
@@ -2807,6 +3051,7 @@ static unsigned long long so_big_request(const CONTEXT *c, unsigned long long *t
 // W3CrashFix.accepted (1.5.0), W3CrashFix.noreport (an empty file users could make), W3CrashFix.id (test builds).
 static wchar_t g_ini[MAX_PATH];
 static int g_openPage = 1;
+static int g_openFolder = 0;                         // OpenLogFolder=1: also open the crash log's folder after a crash
 static void ini_get(const wchar_t *key, char *out, int n) {
     wchar_t w[128]; w[0] = 0;
     GetPrivateProfileStringW(L"W3CrashFix", key, L"", w, 128, g_ini);
@@ -2850,6 +3095,8 @@ static void load_settings(void) {
     }
     ini_get(L"OpenReportPage", v, sizeof v);
     g_openPage = strcmp(v, "0") != 0;
+    ini_get(L"OpenLogFolder", v, sizeof v);
+    g_openFolder = !strcmp(v, "1");
     // GpuCrashDetails is ON by default since 2.3.0 (Onno, 26 Nov 2026: "yes switch it on"; all six GPU
     // crash reports so far came without the details). Earlier versions wrote "GpuCrashDetails=0" into the file themselves
     // as the visible default, so a 0 there is not the user's choice: it is switched on once, and DefaultsSet=2 records
@@ -3071,7 +3318,7 @@ static const struct { const char *key, *note; } g_notes[] = {
       "; You choose whether to send it. Takes effect at the next game start.\r\n" },
     { "GameBugGuard",
       // 3.8.0: a new first line ("blocks"), so the 3.7.0 note that called the list guards "tested game version only" is replaced.
-      "; GameBugGuard: 1 = W3CrashFix blocks four known game bugs that can crash the game (default).\r\n"
+      "; GameBugGuard: 1 = W3CrashFix blocks six known game bugs that can crash the game (default).\r\n"
       "; 0 = off: the game's code is not touched. W3CrashFix.activity.log says whether the guards are\r\n"
       "; on, and when they step in.\r\n"
       "; One bug crashes the game right after loading. On the tested game version its guard also skips\r\n"
@@ -3082,6 +3329,8 @@ static const struct { const char *key, *note; } g_notes[] = {
       "; What does not fit is left out; left-out textures can show as black trees or bushes.\r\n"
       "; The fourth (experimental, tested game version only): the inventory screen can look up an item\r\n"
       "; that is not in the game's list. That one item is then left out of Geralt's figure.\r\n"
+      "; The fifth and sixth (the same): a mod name with an impossible length in a save is read as empty,\r\n"
+      "; and a frame that was already cleaned up is not marked as finished a second time.\r\n"
       "; Takes effect at the next game start.\r\n" },
     { "CpuErrorRetry",
       // Shorter, with an example of when it helps (Onno, 10 Dec 2026: "you might be able to finish your boss
@@ -3097,11 +3346,17 @@ static const struct { const char *key, *note; } g_notes[] = {
       "; own risk and look for the cause first: the README has tips.\r\n"
       "; Tested with a simulated error only. Takes effect at the next game start.\r\n" },
     { "OpenReportPage",
-      "; OpenReportPage: 1 = after a crash the report page opens (default). 0 = nothing opens. The\r\n"
-      "; crash log is saved either way.\r\n" },
+      "; OpenReportPage: 1 = after a crash the report page opens (default). 0 = it does not open.\r\n"
+      "; The crash log is saved either way.\r\n" },
+    { "OpenLogFolder",
+      "; OpenLogFolder: 1 = after a crash a folder window opens with the crash log selected, handy if\r\n"
+      "; you like to drag the file onto the upload page. 0 = off (default).\r\n" },
     { "DefaultsSet",
       "; DefaultsSet: the mod notes here which default settings it has already applied, so it never\r\n"
       "; undoes your own choices. Leave it as it is.\r\n" },
+    { "LastCrashes",
+      "; LastCrashes: where the last crashes of a game without other mods were. After three different\r\n"
+      "; places the report page has a tip about it. The mod keeps this up to date. Leave it as it is.\r\n" },
     { "UnknownCrashPending",
       "; UnknownCrashPending: 1 = the last crash was one the mod does not know yet, and the next game\r\n"
       "; start asks whether to switch on crash dumps. The mod sets it back to 0. Leave it as it is.\r\n" },
@@ -3370,13 +3625,38 @@ static BOOL CALLBACK find_report_page(HWND h, LPARAM out) {
     return FALSE;
 }
 
-// Opens the report page. Runs on its own thread (rule 3 above).
+// OpenLogFolder=1 (Onno, 24 Dec 2026: "to me the intrusive part was the resizing, not necessarily the opening",
+// "ini default 0"): an Explorer window on the crash log's folder, with the log selected, for players who like to drag
+// the file. The mod never moves, resizes or raises it: Explorer remembers a window's last size, and the small window of
+// 1.6.0 to 3.6.0 made the player's next Explorer window small too. It opens BEFORE the report page, because the window
+// that opens last ends up in front, and the page has the instructions. The wait (at most 1.5 s) only reads which
+// window is in front and its class; neither waits for another program (rules 1 and 2 above).
+static void open_log_folder(void) {
+    wchar_t log[MAX_PATH + 64], cmd[MAX_PATH + 96];
+    wsprintfW(log, L"%s" W3CF_REPORT_DIR_W L"\\W3CrashFix.crash.log", g_dir);
+    if (GetFileAttributesW(log) == INVALID_FILE_ATTRIBUTES) { logf("crash report: the log folder was not opened, there is no crash log in it"); return; }
+    wsprintfW(cmd, L"explorer.exe /select,\"%s\"", log);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { logf("crash report: the log folder could not be opened (%lu)", GetLastError()); return; }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    int front = 0;
+    for (int i = 0; g_openPage && i < 15 && !front; i++) {
+        Sleep(100);
+        wchar_t cls[64]; HWND h = GetForegroundWindow();
+        front = h && other_process(h) && GetClassNameW(h, cls, 64) && !lstrcmpW(cls, L"CabinetWClass");
+    }
+    logf("crash report: opened the crash log's folder (OpenLogFolder=1)");
+}
+
+// Opens the report page, and before it the log folder if asked for. Runs on its own thread (rule 3 above).
 static wchar_t g_crPage[MAX_PATH];                   // full path of W3CrashFix-report.html
 static DWORD WINAPI report_windows(LPVOID unused) {
     (void)unused;
     DWORD t0 = GetTickCount();                           // the log lines below give times in ms from here
-    // The report page opens in the user's default browser. After a crash the page is the only thing the mod
-    // opens: its Send button copies the crash log folder's path, so the player pastes it into the upload page's
+    if (g_openFolder) open_log_folder();
+    if (!g_openPage) return 0;
+    // The report page opens in the user's default browser. By default the page is the only thing the mod
+    // opens after a crash: its Send button copies the crash log folder's path, so the player pastes it into the upload page's
     // file window and picks the file there. (Earlier versions also opened a small Explorer window on the crash
     // log's folder; Onno, 10 Dec 2026: "i'm thinking of getting rid of it altogether".)
     HWND bw = NULL;
@@ -3615,20 +3895,47 @@ static DWORD WINAPI dred_switch_on(LPVOID held) {
 // memory -> not listed.
 // Optional REX prefix 40 to 4F first. A single-byte opcode (not here) has no ModRM and is never counted.
 // Reading goes through ReadProcessMemory, the same safe way as so_big_request, so it never faults on the crash path.
-static int cpu_no_memory(const void *ip) {
-    unsigned char b[3] = {0, 0, 0};
-    SIZE_T got = 0;
-    if (!ip || !ReadProcessMemory(GetCurrentProcess(), (void *)ip, b, sizeof b, &got) || got < 1) return 0;   // can't read it: may use memory
+// 3.9.0, from two players' reports: also 81 and 83 (the same operations with a fixed number; +0x1CFADA9 is 49 83 C0 40 =
+// add r8,0x40) and lea (8D: it works out an address but never goes there). And A0 to A3 (mov between rax and one fixed
+// 8-byte address in the instruction): it does use memory, but only there, so another reported address is just as
+// impossible (+0x1CFAB44, in the middle of another instruction, reported 0x1011). Windows reports -1 when the processor
+// gives no address, so that one is never counted for A0 to A3.
+static int cpu_bytes_no_memory(const unsigned char *b, size_t got, ULONG_PTR reported) {
     size_t op = 0;
+    if (!got) return 0;
     if (b[0] >= 0x40 && b[0] <= 0x4F) { if (got < 2) return 0; op = 1; }   // REX prefix first, then the opcode
     unsigned o = b[op];
-    static const unsigned char ok[15] = {0x31, 0x33, 0x01, 0x03, 0x29, 0x2B, 0x21, 0x23, 0x09, 0x0B, 0x39, 0x3B, 0x85, 0x89, 0x8B};
-    int on = 0;
-    for (unsigned i = 0; i < 15; i++) if (o == ok[i]) { on = 1; break; }
-    if (!on) return 0;
+    if (o >= 0xA0 && o <= 0xA3) {
+        ULONG_PTR to; if (got < op + 9 || reported == ~(ULONG_PTR)0) return 0;
+        memcpy(&to, b + op + 1, 8);
+        return reported + 8 < to || reported > to + 8;
+    }
+    static const unsigned char ok[17] = {0x31, 0x33, 0x01, 0x03, 0x29, 0x2B, 0x21, 0x23, 0x09, 0x0B, 0x39, 0x3B, 0x85, 0x89, 0x8B, 0x81, 0x83};
     if (got < op + 2) return 0;          // need the ModRM byte that follows the opcode
-    return b[op + 1] >= 0xC0;           // both sides registers (Mod = 11): the instruction cannot touch memory
+    if (o == 0x8D) return b[op + 1] < 0xC0;
+    for (unsigned i = 0; i < sizeof ok; i++) if (o == ok[i]) return b[op + 1] >= 0xC0;   // both sides registers (Mod = 11): the instruction cannot touch memory
+    return 0;
 }
+static int cpu_no_memory(const void *ip, ULONG_PTR reported) {
+    unsigned char b[10] = {0};
+    SIZE_T got = 0;
+    if (!ip) return 0;                                                     // can't read it: may use memory
+    if (!ReadProcessMemory(GetCurrentProcess(), ip, b, sizeof b, &got) && (!ReadProcessMemory(GetCurrentProcess(), ip, b, 3, &got))) return 0;
+    return cpu_bytes_no_memory(b, got, reported);
+}
+#ifdef W3_CRASHTEST
+static void cpu_selftest(void) {
+    static const struct { unsigned char b[10]; ULONG_PTR at; int want; } t[] = {
+        { {0x49,0x83,0xC0,0x40}, ~(ULONG_PTR)0, 1 },                                  // a player's: add r8,0x40
+        { {0xA3,0xC6,0x0F,0x83,0x5D,0x02,0x00,0x00,0x41,0xF6}, 0x1011, 1 },           // a player's: the middle of an instruction
+        { {0xA3,0x11,0x10,0,0,0,0,0,0}, 0x1011, 0 }, { {0xA3,0xC6,0x0F,0x83,0x5D,0x02,0x00,0x00,0x41}, ~(ULONG_PTR)0, 0 },
+        { {0x33,0xD2}, 1, 1 }, { {0x48,0x8D,0x4C,0x24,0x20}, 1, 1 }, { {0x83,0x00,0x40}, 1, 0 }, { {0x49,0x83,0x40,0x08,0x01}, 9, 0 },
+        { {0x89,0x01}, 1, 0 }, { {0xC5,0xF8,0x29,0x74,0x24,0x50}, 1, 0 } };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+        if (cpu_bytes_no_memory(t[i].b, sizeof t[i].b, t[i].at) != t[i].want) { logf("processor error check: self-test FAILED (case %d)", (int)i); return; }
+    logf("processor error check: self-test passed (%d cases)", (int)(sizeof t / sizeof t[0]));
+}
+#endif
 
 // Never inlined: its large stack frame must not become part of crash_filter, which also runs on a thread without stack.
 static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
@@ -3682,6 +3989,10 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     else logf("[CRASH] object list guard: %s", g_olState);
     if (g_il) logf("[CRASH] item lookup guard: %s, passed over %ld unknown item number(s) this session%s", g_ilState, g_il->cnt, g_il->all ? " (TEST: every item was being passed over)" : "");
     else logf("[CRASH] item lookup guard: %s", g_ilState);
+    for (int i = 0; i < 3; i++) {
+        XGuard *g = i == 0 ? &g_sv : i == 1 ? &g_f1 : &g_fr;
+        if (g->d) logf("[CRASH] %s: %s, stepped in %ld time(s) this session", g->name, g->state, g->d->cnt); else logf("[CRASH] %s: %s", g->name, g->state);
+    }
     if (g_cpuRetry) { LONG r = g_cpuRetries; logf("[CRASH] processor error retry: on (CpuErrorRetry=1), retried %ld time(s) this session", (long)(r > W3CF_CPU_RETRY_MAX ? W3CF_CPU_RETRY_MAX : r)); }
 
     long long rva = g_base ? (long long)((unsigned char *)er->ExceptionAddress - g_base) : -1;
@@ -3707,7 +4018,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     if (code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 && rva >= 0 && (ULONG_PTR)rva < imgSize) {
         if (er->ExceptionInformation[0] == 8 && er->ExceptionInformation[1] != (ULONG_PTR)er->ExceptionAddress)
             cpuForm = 1;
-        else if ((er->ExceptionInformation[0] == 0 || er->ExceptionInformation[0] == 1) && cpu_no_memory(er->ExceptionAddress))
+        else if ((er->ExceptionInformation[0] == 0 || er->ExceptionInformation[0] == 1) && cpu_no_memory(er->ExceptionAddress, er->ExceptionInformation[1]))
             cpuForm = 2;
     }
 #ifdef W3_CRASHTEST
@@ -3736,7 +4047,19 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         && ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->FileHeader.TimeDateStamp == W3_PATCH_502_TIMESTAMP) {
         if (rva == IL_FAULT) ki = 4;                     // the inventory figure, an item not in the list
         else if (rva == 0x26D1B2A) ki = 5;               // the saved state of a place, a value the reader can't read
+        else if (rva == FR_FAULT || rva == FR_FAULT1) ki = 7;   // a frame already cleaned up (see the frame guard)
     }
+    // Known crash 6 (3.9.0): the save's list of mods, a name of an impossible length (see the save text guard). The address is
+    // the compiler's stack check, where any stack overflow can end, so the two callers must be in the call stack too.
+    if (ki < 0 && g_base && code == EXCEPTION_STACK_OVERFLOW && rva == SV_FAULT && strstr(g_crStack, "witcher3.exe+0x26C978E ")
+        && ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->FileHeader.TimeDateStamp == W3_PATCH_502_TIMESTAMP) {
+        if (strstr(g_crStack, "witcher3.exe+0x1F85DAA ")) ki = 6;
+#ifdef W3_CRASHTEST
+        if (g_testCrash == 13) ki = 6;                   // Ctrl+Alt+Shift+1 calls the text reader directly
+#endif
+    }
+    // Known crash 8 (3.9.0): an illegal instruction in the game on a PC that can't run AVX (see cpu_info).
+    if (ki < 0 && code == EXCEPTION_ILLEGAL_INSTRUCTION && !g_avx && rva >= 0 && (ULONG_PTR)rva < imgSize) ki = 8;
     // The verdict. Since 3.0.0 W3CrashFix no longer has the descriptor heap fix (game patch 5.02 has it), so the verdict
     // no longer says whether this is "the crash W3CrashFix fixes"; the one bug it guards against since 3.2.0 (the game
     // bug guard) is told by known crash 1 below. It says three things:
@@ -3775,7 +4098,13 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         if (GetEnvironmentVariableA("W3CF_TEST_KNOWN", tk, sizeof tk) && tk[0]) {
             static IlData fakeIl;
             if (!strcmp(tk, "5")) ki = 5;
-            else {
+            else if (tk[0] == '6' || tk[0] == '7') {     // 6off / 6on / 6broken, 7off / 7on / 7broken (3.9.0)
+                static XgData fake;
+                XGuard *g = tk[0] == '6' ? &g_sv : &g_fr;
+                ki = tk[0] - '0';
+                g->d = !strcmp(tk + 1, "on") ? &fake : NULL;
+                g->state = g->d ? "on (test)" : !strcmp(tk + 1, "broken") ? "off (patching failed: test)" : "off (GameBugGuard=0)";
+            } else {
                 ki = 4;
                 if (!strcmp(tk, "4on")) { g_il = &fakeIl; g_ilState = "on (test)"; }
                 else if (!strcmp(tk, "4broken")) { g_il = NULL; g_ilState = "off (patching failed: test)"; }
@@ -3811,7 +4140,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
                 snprintf(others + n, sizeof others - n, " W3CrashFix's game bug guard was off (GameBugGuard=0 in W3CrashFix.ini): turning it on "
                          "(GameBugGuard=1) is the next thing to try%s.", slot ? ", if it happens again also without W3PtSlotFix.asi for a test, since it sits on the way into the same game function" : "");
         }
-    } else if (g_crOthers[0] && (ki == 2 || ki == 3 || ki == 4 || ki == 5))
+    } else if (g_crOthers[0] && ki >= 2)
         // 3.4.0 (pre-release check, 5 Dec 2026): known crash 2 points to the processor, so an add-on in the stack is
         // named without blaming it (the old sentence below said "most likely caused by another mod" next to "not a mod").
         // Known crash 3 the same: why the picture output failed is not known, and its tips name add-ons as one thing to try.
@@ -3835,7 +4164,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
                  "overlay or other add-on). This crash is most likely caused by another mod or add-on, not by the game itself: "
                  "the place to ask is the author of %s.", g_crOthers, strchr(g_crOthers, ',') ? "are" : "is",
                  strchr(g_crOthers, ',') ? "those files" : "that file");
-    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && ki != 1 && ki != 2 && ki != 3 && ki != 5 && (g_modsFound > 0 || nOtherFiles > 1 || g_managedFiles))
+    else if (!g_crOurs && strncmp(g_gpuState, "REMOVED", 7) && (ki < 0 || ki == 0 || ki == 4) && (g_modsFound > 0 || nOtherFiles > 1 || g_managedFiles))
         snprintf(others, sizeof others, " This game runs %d in-game mod(s) and %d other DLL or ASI file(s)%s, so another mod or add-on is a likely "
                  "cause. W3CrashFix cannot tell which one. Does the crash also happen without them? If not, the authors of those mods are the ones to ask.%s",
                  g_modsFound, nOtherFiles,
@@ -4005,6 +4334,25 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
           { "Load your last save again.",
             "If it happens every time at the same place, try an older save.",
             "Please send this crash log with the Send button: it helps to see when and where this happens." } },
+        // Known crash 6 (3.9.0): the save text guard is the answer; its first tip depends on the guard (kTips below).
+        { "The game crashed while it loaded a save. A save holds a list of the mods that were installed, and one name in this save's list has "
+          "an impossible length, so the game asked for more working memory than it can ever have. That is a bug in the game itself: it "
+          "has been seen on games with and without mods.",
+          { "Turn on W3CrashFix's save text guard with GameBugGuard=1 in W3CrashFix.ini (the default): the game then reads that one name as empty and can go on loading.",
+            "Load an older save, or another one.",
+            "Please send this crash log with the Send button: it shows whether the guard was on." } },
+        // Known crash 7 (3.9.0): the frame guard is the answer.
+        { "The game crashed at the end of drawing a frame. One part of the game had already cleaned up that frame when another part still wanted "
+          "to mark it as finished, and it didn't check. That is a bug in the game itself: it has been seen on games with and without mods.",
+          { "Turn on W3CrashFix's frame guard with GameBugGuard=1 in W3CrashFix.ini (the default): the game then passes over that one step, which was already done.",
+            "Please send this crash log with the Send button: it shows whether the guard was on." } },
+        // Known crash 8 (3.9.0): no AVX.
+        { "The game uses AVX instructions, and this PC can't run them, so the game stopped at the first one. Either the processor has no AVX, or "
+          "AVX is switched off in Windows or the BIOS. No mod causes this, and W3CrashFix can't work around it.",
+          { "Look up your processor on its maker's website: the specifications say whether it has AVX. Its name is in the crash log, in the line \"Processor\".",
+            "If it has AVX: check in the BIOS that AVX is not switched off, and update the BIOS.",
+            "AVX can also be switched off in Windows, with the boot setting \"xsavedisable\". If you or a program changed that, change it back and restart the PC.",
+            "If it has no AVX, this version of the game can't run on it." } },
     };
     // Known crash 1's second tip by what the guard was doing (3.4.0, pre-release check of 5 Dec 2026: the fixed
     // "Keep GameBugGuard=1 ... W3CrashFix then makes the game skip this read" was wrong when the guard was on, when
@@ -4025,6 +4373,15 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         kTips[0] = "W3CrashFix's item lookup guard was on, but this crash reached the same game function by another way, which the guard does not watch.";
     else if (ki == 4 && strncmp(g_ilState, "off (GameBugGuard=0)", 20))
         kTips[0] = "W3CrashFix's item lookup guard was not working in this session: the \"item lookup guard\" lines in the log say why.";
+    if (ki == 6 || ki == 7) {
+        const XGuard *g = ki == 6 ? &g_sv : rva == FR_FAULT1 ? &g_f1 : &g_fr;
+        if (g->d && !g->changed)
+            kTips[0] = ki == 6 ? "W3CrashFix's save text guard was on, but this crash reached the same place in a way the guard does not recognise."
+                               : "W3CrashFix's frame guard was on, but this crash reached the same place in a way the guard does not recognise.";
+        else if (strncmp(g->state, "off (GameBugGuard=0)", 20))
+            kTips[0] = ki == 6 ? "W3CrashFix's save text guard was not working in this session: the \"save text guard\" lines in the log say why."
+                               : "W3CrashFix's frame guard was not working in this session: the \"frame guard\" lines in the log say why.";
+    }
     // Known crash 0 with INVALID_CALL or ACCESS_DENIED (3.7.0; Havoc, 12 Dec 2026: "Yes, correct it"): Windows then says that a
     // request to the graphics card was not allowed, so "a matter of the driver or the hardware, a mod cannot prevent it"
     // would contradict the GPU state line. Who sent the request is not known, and the text says so.
@@ -4049,11 +4406,11 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         kWhat = (er->ExceptionInformation[0] == 1)
               ? "The processor reported an error that the game's code at the crash address cannot cause: Windows says the "
                 "processor tried to write to an address the instruction at the crash address cannot touch (that instruction "
-                "uses no memory at all). It points to the processor (an overclock, an undervolt, memory settings or heat) or "
+                "uses no memory, or a different address). It points to the processor (an overclock, an undervolt, memory settings or heat) or "
                 "to a program outside the game, not to a mod."
               : "The processor reported an error that the game's code at the crash address cannot cause: Windows says the "
                 "processor tried to read from an address the instruction at the crash address cannot touch (that instruction "
-                "uses no memory at all). It points to the processor (an overclock, an undervolt, memory settings or heat) or "
+                "uses no memory, or a different address). It points to the processor (an overclock, an undervolt, memory settings or heat) or "
                 "to a program outside the game, not to a mod.";
     }
     const char *gpuTip = ki != 0 ? NULL
@@ -4075,6 +4432,35 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         else
             snprintf(retryTip, sizeof retryTip, "The experimental retry was on (CpuErrorRetry=1 in W3CrashFix.ini): it let the game carry on %ld time(s) "
                      "this session before this crash. The cause is still there.", (long)rn);
+    }
+    // Crashes in different places (3.9.0; Onno, 24 Dec 2026, about a player whose game crashes somewhere else each time: "maybe we
+    // should help [them] a bit"). A bug in the game usually crashes in the same place; a PC that isn't fully stable crashes
+    // anywhere. W3CrashFix.ini remembers where the last crashes were (LastCrashes: the game's build, then at most six addresses),
+    // only for a game without other mods, only inside the game's own code, and not for crashes that are explained in another way.
+    static char placesHint[640];
+    placesHint[0] = 0;
+    int places = (ki < 0 || ki == 2) && rva >= 0 && (ULONG_PTR)rva < imgSize && !g_crOurs && !g_crOthers[0] && !g_oldGame
+              && g_modsFound == 0 && nOtherFiles <= 1 && !g_managedFiles;
+#ifdef W3_CRASHTEST
+    if (g_testCrash) places = 0;
+#endif
+    if (places) {
+        char old[128], now[128], me[20], build[12]; int n, cnt = 1;
+        snprintf(build, sizeof build, "%08lX", (unsigned long)((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->FileHeader.TimeDateStamp);
+        snprintf(me, sizeof me, "%llX", (unsigned long long)rva);
+        n = snprintf(now, sizeof now, "%s,%s", build, me);
+        ini_get(L"LastCrashes", old, sizeof old);
+        if (!strncmp(old, build, 8) && old[8] == ',')    // another build of the game has other addresses: start again
+            for (char *p = strtok(old + 9, ","); p && cnt < 6 && n < (int)sizeof now - 20; p = strtok(NULL, ","))
+                if (strcmp(p, me)) { n += snprintf(now + n, sizeof now - n, ",%s", p); cnt++; }
+        ini_set(L"LastCrashes", now);
+        if (cnt >= 3) {
+            snprintf(placesHint, sizeof placesHint, "The last crashes of this game were in %d different places, without other mods. A bug in the game usually "
+                     "crashes in the same place, so this PC is probably not fully stable. We can't fix that from our side. What may help: remove any overclock or undervolt "
+                     "of the processor, the memory and the graphics card; try once with XMP or EXPO off; test the memory, for example with MemTest86; "
+                     "and check the temperatures while playing.", cnt);
+            logf("[CRASH] different places: %s", placesHint);
+        }
     }
     static char knownLine[1536];
     knownLine[0] = 0;
@@ -4120,6 +4506,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
              "Files in the call stack: %s\r\n"
              "Session length: %lu min\r\n"
              "Before the crash: %s\r\n"
+             "Processor: %s%s\r\n"
              "Graphics card: %s\r\n"
              "GPU state: %s\r\n"
              "Picture output: %s\r\n"
@@ -4128,12 +4515,12 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
              "%s"
              "Descriptor heaps: %lld live + %lld sampler (peak %lld + %lld), %lld failed creations%s\r\n"
              "Memory: %s\r\n"
-             "Verdict: %s\r\n%s%s",
+             "Verdict: %s\r\n%s%s%s%s",
              g_oldGame ? "older than patch 5.02 (please update the game)" : "patch 5.02 or newer",
              (unsigned long)code, exc_name(code), detail, at, g_crRegs, g_crStack, g_crFiles,
-             (unsigned long)((GetTickCount() - g_t0) / 60000), evs, g_adapterName, g_gpuState, scState, g_gameSettings, g_otherFiles, managed,
+             (unsigned long)((GetTickCount() - g_t0) / 60000), evs, g_cpuName, g_avx ? "" : " (no AVX, or AVX switched off)", g_adapterName, g_gpuState, scState, g_gameSettings, g_otherFiles, managed,
              g_live[0][1], g_live[1][1], g_peakSv[0], g_peakSv[1], g_failed, gone,
-             mem, verdict, knownLine, test);
+             mem, verdict, knownLine, placesHint, placesHint[0] ? "\r\n" : "", test);
 
     // W3CrashFix.crash.log = the summary + this session's whole log. Only a newer crash overwrites it. It gets a
     // folder of its own next to the mod, holding nothing else: the report page's Send button copies the path of
@@ -4250,6 +4637,10 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
         if (retryTip[0]) { html_esc(retryTip, e, sizeof e); put(f, e); }
         put(f, "</div><pre hidden>");   // keeps the "</pre>" below balanced
     }
+    if (placesHint[0]) {                                 // crashes in different places (see there)
+        char e[1024]; html_esc(placesHint, e, sizeof e);
+        put(f, "</pre><div class=\"k\"><b>Is this PC stable?</b> "); put(f, e); put(f, "</div><pre hidden>");
+    }
     // Unknown crash (3.1.0; Onno, 30 Nov 2026: "are users encouraged enough to upload their logs and/or dumps when they
     // encounter an unknown crash?"). The crash we want most used to sit only as a sentence at the end of the grey
     // verdict; it gets a box of its own now, like a known crash, after the verdict and before "The file(s) to send".
@@ -4332,6 +4723,8 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
            "<p class=\"s\">The game's own crash reporter may also appear. That one reports to the game's developers; this page is only about the W3CrashFix mod. You can use both.</p>"
            "<p class=\"s\">Don't want this page to open after a crash? Open <code>W3CrashFix.ini</code> (next to the mod, in the game's <code>bin\\x64_dx12</code> folder) with Notepad and "
            "change <code>OpenReportPage=1</code> to <code>OpenReportPage=0</code>. The crash log is still saved.</p>"
+           "<p class=\"s\">Would you rather drag the file onto the upload page? Set <code>OpenLogFolder=1</code> in the same file: after a "
+           "crash, a folder window with the crash log then opens too.</p>"
            // footnote: why the report is shown in the browser (the other ways that were considered, and why not those).
            // Never call it a "web page": it is a local file and not on the web.
            "<hr style=\"border:0;border-top:1px solid #333;margin:22px 0 10px\">"
@@ -4364,7 +4757,7 @@ static __attribute__((noinline)) void crash_report(EXCEPTION_POINTERS *ep) {
     put(f, sizeHead); put(f, kb); put(f, sizeTail);
     CloseHandle(f);
 
-    if (!g_openPage) { logf("crash report: saved; the page was not opened because OpenReportPage=0 in W3CrashFix.ini"); return; }
+    if (!g_openPage) { logf("crash report: saved; the page was not opened because OpenReportPage=0 in W3CrashFix.ini"); if (!g_openFolder) return; }
     // The report page is opened on a thread of its own, and this thread waits for it for at most twelve seconds
     // (see the rules above find_report_page). If that thread should ever get stuck, the crash path still ends here
     // and the game's own crash reporter gets its turn.
@@ -4464,6 +4857,19 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     }
     if (g_inPrevThis) return EXCEPTION_CONTINUE_SEARCH;   // (a): THIS thread is inside its own hand-off and the game's handler called us back - nothing to add, do not run it again
     if (g_prevFilter) { g_inPrevThis = 1; LONG r = g_prevFilter(ep); g_inPrevThis = 0; return r; }   // (b)/(c)/(d): the report crashed, or another thread crashed while the first is still in the handler - the game's reporter still gets its turn
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// Without AVX only (see cpu_info; registered in DllMain): the first illegal instruction inside the game gets its report here. At
+// the first start the license window may still be open: the game's thread then waits for the answer, as it does at its window.
+static HANDLE g_licDone;                             // see hold_game
+static LONG CALLBACK avx_notice(EXCEPTION_POINTERS *ep) {
+    static volatile LONG once;
+    ULONG_PTR ad = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress, b = (ULONG_PTR)g_base;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION || !b || ad < b
+        || ad - b >= ((IMAGE_NT_HEADERS64 *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew))->OptionalHeader.SizeOfImage
+        || InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_licDone) { WaitForSingleObject(g_licDone, INFINITE); Sleep(500); }   // 500 ms: after the crash-dump offer the mod starts right behind it
+    if (g_accepted && InterlockedExchange(&g_crashed, 1) == 0) crash_report(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 // First notice of a serious-looking exception, before anyone had a chance to handle it. Only logs a line (at most
@@ -4577,6 +4983,16 @@ static __attribute__((noinline)) int so_deep(unsigned n) {
 }
 // PageDown (known crash 5): the game's reader of saved state that "reads" a flag byte with bit 4 (see kc5_read).
 static void kc5_read(void *file, void *buf, unsigned n) { (void)file; if (n) *(unsigned char *)buf = 4; }
+// 1 (save text guard): a save reader that hands out the length bytes of a player's save, then letters. 2 (frame guard): the
+// job's own work, during which the frame's pointer is cleared, as the game's clean-up does.
+static unsigned g_xtPos;
+static void xt_read(void *file, unsigned char *buf, unsigned n) {
+    static const unsigned char len[4] = { 0xDE, 0x80, 0x80, 0x30 };
+    (void)file;
+    for (unsigned i = 0; i < n; i++, g_xtPos++) buf[i] = g_xtPos < 4 ? len[g_xtPos] : 'A';
+}
+static void **g_xtSlot;
+static void xt_job(void *task) { (void)task; *g_xtSlot = NULL; }
 static DWORD WINAPI crash_keys(LPVOID unused) {
     (void)unused;
     for (;;) {
@@ -4721,6 +5137,39 @@ static DWORD WINAPI crash_keys(LPVOID unused) {
                 ((void (*)(void *, void *, void *, void *))(void *)(g_base + 0x26D1AB0))(data, NULL, &file, data);
             }
             logf("TEST: the call returned, the game did not crash");
+            Sleep(1000); g_testCrash = 0;
+        }
+        // 1 / 2 (3.9.0): the two situations of the save text guard and the frame guard, for real, in the game's own code. 1 lets
+        // the game's text reader read a length of -0x300001E (the bytes DE 80 80 30 of a player's save) from a made-up save reader; the
+        // guard's idea of "the save reader" is pointed at it for that one call. 2 calls the worker job with a made-up frame
+        // whose pointer is cleared during the job; 3 the same job with a pointer that is 0 from the start (the first check).
+        // Guard on: a log line, no crash. GameBugGuard=0: known crash 6 / 7 / 7.
+        int k1 = (GetAsyncKeyState('1') & 0x8000) != 0, k2 = (GetAsyncKeyState('2') & 0x8000) != 0, k3 = (GetAsyncKeyState('3') & 0x8000) != 0;
+        if ((k1 || k2 || k3) && InterlockedCompareExchange(&g_testCrash, k1 ? 13 : 14, 0) == 0) {
+            XGuard *g = k1 ? &g_sv : k2 ? &g_fr : &g_f1; size_t at = g->site - g->code; int kn = k1 ? 1 : k2 ? 2 : 3;
+            if (!g_base || !readable(g_base + g->code, g->n) || memcmp(g_base + g->code, g->bytes, at) || memcmp(g_base + g->site + g->len, g->bytes + at + g->len, g->n - at - g->len))
+                logf("TEST: Ctrl+Alt+Shift+%d - this is not the 5.0.17 game code this game bug was read on; nothing done", kn);
+            else {
+                logf("TEST: Ctrl+Alt+Shift+%d - %s (%s): %s", kn, k1 ? "the game reads a text with an impossible length from a save" : k2 ? "a frame is cleaned up while its last job still runs" : "a frame is cleaned up before its last job begins",
+                     g->state, g->d ? "the guard should step in" : k1 ? "the game should crash now with a stack overflow (known crash 6)" : k2 ? "the game should crash now at +0x32FBC8 (known crash 7)" : "the game should crash now at +0x32FBB3 (known crash 7)");
+                if (k1) {
+                    static void *vt[16]; static struct { void **vt; DWORD flags, ver; unsigned char rest[0x40]; } file;
+                    struct { void *text; DWORD n, pad; } str = { NULL, 0, 0 };
+                    g_xtPos = 0; vt[1] = (void *)xt_read; file.vt = vt; file.flags = 2; file.ver = 0xA4;
+                    void *was = NULL;
+                    if (g->d) { was = g->d->vt; g->d->vt = (void *)vt; }
+                    ((void (*)(void *, void *))(void *)(g_base + SV_FN))(&str, &file);
+                    if (g->d) g->d->vt = was;
+                    logf("TEST: the text has %lu letter(s) now (0 = read as empty)", (unsigned long)str.n);
+                } else {
+                    static void *vt[8]; static struct { void **vt; DWORD state, pad; } task;
+                    static unsigned char frame[0x53E0]; void *ctx[2] = { frame, NULL };
+                    vt[3] = (void *)xt_job; task.vt = vt; task.state = 0;
+                    g_xtSlot = (void **)(void *)(frame + 0x53D8); *g_xtSlot = k2 ? (void *)&task : NULL;
+                    ((void (*)(void *))(void *)(g_base + FR_FN))(ctx);
+                }
+                logf("TEST: the call returned, the game did not crash");
+            }
             Sleep(1000); g_testCrash = 0;
         }
         // Home (item lookup guard, 16 Dec 2026): "pass over every item" on / off. The game's real call then takes the
@@ -5010,7 +5459,7 @@ static int license_dialog(void) {
 // loading the mod, so the game is held a little later, at a safe point: when it asks Windows to create its window.
 // The game's import of CreateWindowExA is pointed at h_CreateWindowExA, which waits until the user has chosen.
 typedef HWND (WINAPI *CWEA_t)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
-static HANDLE g_licDone;                             // set once the user has chosen (or the dialog is gone)
+// g_licDone (see avx_notice): set once the user has chosen (or the dialog is gone)
 static void **g_cwSlot;
 static CWEA_t g_cwOrig;
 static volatile LONG g_held;
@@ -5496,6 +5945,8 @@ static void start_work(void) {
     }
     char opv[8]; ini_get(L"OpenReportPage", opv, sizeof opv);
     if (!opv[0]) ini_set(L"OpenReportPage", "1");        // make the setting visible to anyone who opens the file
+    char olf[8]; ini_get(L"OpenLogFolder", olf, sizeof olf);
+    if (!olf[0]) ini_set(L"OpenLogFolder", "0");         // visible, off by default
     char gcd[8]; ini_get(L"GpuCrashDetails", gcd, sizeof gcd);
     if (!gcd[0]) ini_set(L"GpuCrashDetails", "0");       // the same, for the GPU details (off by default, see load_settings)
     if (g_dredWanted) {                                  // before the game creates its graphics device; init waits for that
@@ -5532,6 +5983,12 @@ static void start_work(void) {
     tl_install(strcmp(sgv, "0") != 0, tlTest);
     ol_install(strcmp(sgv, "0") != 0, olTest);
     il_install(strcmp(sgv, "0") != 0);                   // the item lookup guard (see there), same setting
+#ifdef W3_CRASHTEST
+    xg_stubtest(); cpu_selftest();
+#endif
+    xg_install(&g_sv, strcmp(sgv, "0") != 0);            // the save text guard and the frame guard (see there), same setting
+    xg_install(&g_f1, strcmp(sgv, "0") != 0);
+    xg_install(&g_fr, strcmp(sgv, "0") != 0);
     so_prepare();                                        // the report thread for a stack overflow, before the handler that uses it
     guard_filter(1);                                     // installs ours; crash_notice first in line
     {                                                    // task 33: re-assert ours every 2 s (see guard_watch), also while init waits
@@ -5540,7 +5997,7 @@ static void start_work(void) {
         else logf("crash handler: the 2 s check could not be started (error %lu) - the handler is only re-checked every 30 s", GetLastError());
     }
 #ifdef W3_CRASHTEST
-    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F1 = stack overflow, F2 = no picture output, F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer, Home = the item lookup guard passes over every item (on / off), PageUp / PageDown = the game bugs of known crashes 4 / 5");
+    logf("TEST BUILD - crash keys are enabled: Ctrl+Alt+Shift+F1 = stack overflow, F2 = no picture output, F7 = crash inside the mod, F8 = crash outside the mod, F9 = GPU crash (device removed), F6 = the processor error (with CpuErrorRetry=1: retried), F10 / F11 = the game bug of the game bug guard, F12 = call through an empty pointer, Home = the item lookup guard passes over every item (on / off), PageUp / PageDown = the game bugs of known crashes 4 / 5, 1 / 2 / 3 = the game bugs of the save text guard / the frame guard / its first check");
     HANDLE k = CreateThread(NULL, 0, crash_keys, NULL, 0, NULL);
     if (k) CloseHandle(k);
 #endif
@@ -5603,6 +6060,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r) {
         int ask = wcsstr(exe, L"witcher3.exe") && !accepted_this_license();
         g_accepted = !ask;
         game_version();
+        cpu_info();
+        if (!g_avx && g_base) AddVectoredExceptionHandler(1, avx_notice);
         if (!ask) {
             // The crash-dump offer (3.1.0): if the last session ended with an unknown crash and CrashDump is still
             // off, the offer is shown before the game's window is created, exactly like the license dialog. A dialog
